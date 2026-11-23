@@ -169,6 +169,8 @@ SSO Identity Settings links the site to its browser client.
 
 #### Choose how Frappe accepts sign-ins
 
+**Site without an identity provider.** Until `sso_issuer` is set, the guard holds no one to the identity provider, whatever `force_sso` says: every user signs in as without the app. Setting `sso_issuer` turns the guard on, with `force_sso` at `1` unless the site config says otherwise.
+
 **SSO-only site.** Set `force_sso` to `1` (the default) and run `bench --site <site> migrate`. Migration turns off email-link login, disables public signup, and expires pending invitations. The guard also blocks new invitations and ordinary password resets, and suppresses welcome emails.
 
 **Mixed-access site.** Set `force_sso` to `0` when some users need local sign-in. Provider-bound users and administrative users still require SSO, except the named emergency account. Re-enable email-link login or signup explicitly if your site needs them.

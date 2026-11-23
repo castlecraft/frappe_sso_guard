@@ -28,10 +28,12 @@ def _not_an_administrator():
 
 
 def _force_sso(forced):
-	"""force_sso is read from the site's file on every request, so the switch is patched instead."""
+	"""force_sso is read from the site's file on every request, so the switch is patched instead, on a site with
+	its identity provider: without one, the guard holds no one to it."""
 	return (
 		patch.object(session_guard, "is_sso_forced", return_value=forced),
 		patch.object(password_guard, "is_sso_forced", return_value=forced),
+		patch.object(session_guard, "is_sso_configured", return_value=True),
 	)
 
 

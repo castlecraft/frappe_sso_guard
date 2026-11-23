@@ -90,6 +90,7 @@ def test_get_sso_config_falls_back_to_the_site_config_key(mock_frappe):
 
 @pytest.mark.security
 def test_sign_in_is_refused_without_a_pinned_issuer(mock_frappe):
+	mock_frappe.conf.pop("sso_issuer")
 	mock_frappe.get_single.return_value = MockDoc(social_login_key="keycloak")
 	with pytest.raises(idp.SSONotConfiguredError, match="sso_issuer"):
 		idp.get_sign_in_config()

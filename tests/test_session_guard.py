@@ -39,6 +39,20 @@ def test_guest_is_allowed(mock_frappe):
 	enforce_session_guard(login_as("Guest"))
 
 
+@pytest.mark.parametrize("force_sso", [0, 1])
+def test_a_site_without_an_issuer_holds_no_one_to_sso(mock_frappe, audit, force_sso):
+	"""No identity provider to sign in through: an administrator signs in by password, nothing is forced."""
+	mock_frappe.conf.pop("sso_issuer")
+	mock_frappe.conf["force_sso"] = force_sso
+	mock_frappe.conf["sso_break_glass_user"] = None
+	mock_frappe.get_roles.return_value = ["Administrator", "System Manager"]
+
+	enforce_session_guard(login_as("Administrator"))
+
+	assert not session_guard.is_sso_forced()
+	audit.log.assert_not_called()
+
+
 def test_without_a_request_is_allowed_logged_and_notified(mock_frappe, audit):
 	mock_frappe.conf["force_sso"] = 1
 	mock_frappe.local.http_request = None
