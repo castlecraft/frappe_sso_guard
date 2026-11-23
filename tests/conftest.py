@@ -31,7 +31,7 @@ class MockDoc(dict):
 def mock_frappe(mocker):
 	"""Replaces frappe in the modules under test, so that no test can need a site, database or Redis."""
 	mock = MagicMock()
-	mock.conf = {}
+	mock.conf = {"sso_issuer": "https://idp.example.org/realms/test"}  # a site with its identity provider
 	# A MagicMock attribute is truthy, which would pass for a signed-in callback or a live request.
 	mock.flags = SimpleNamespace(oidc_session_authorized=False)
 	mock.local = SimpleNamespace(http_request=MagicMock())

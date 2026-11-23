@@ -10,9 +10,15 @@ from frappe_sso_guard.services.idp import get_provider_key
 ADMIN_ROLES = ("Administrator", "System Manager", "UCM Administrator", "UCM Data Manager")
 
 
+def is_sso_configured() -> bool:
+	"""Whether the site names its identity provider (sso_issuer). Without one nobody can sign in through it, so the
+	guard holds no one to it: every check below is off until the issuer is set."""
+	return bool((frappe.conf or {}).get("sso_issuer"))
+
+
 def is_sso_forced() -> bool:
 	conf = frappe.conf or {}
-	return int(conf.get("force_sso", 1)) == 1
+	return is_sso_configured() and int(conf.get("force_sso", 1)) == 1
 
 
 def get_break_glass_user() -> str | None:
@@ -49,6 +55,7 @@ def enforce_session_guard(login_manager):
 	"""Minimal session guard:
 
 	- Guest: Always allowed.
+	- No identity provider configured (no sso_issuer): Allowed, as without the app.
 	- CLI (bench browse): no web request -> Allowed, logged and notified.
 	- Authorized OIDC Callback: frappe.flags.oidc_session_authorized -> Allowed.
 	- When force_sso == 1: Blocks every other web session but the break-glass account's, whichever
@@ -59,7 +66,7 @@ def enforce_session_guard(login_manager):
 	"""
 	user = login_manager.user
 
-	if user == "Guest":
+	if user == "Guest" or not is_sso_configured():
 		return
 
 	# CLI bypass (bench browse)

@@ -14,6 +14,7 @@ Add the following keys to your site's `site_config.json`:
 
 ### Parameters:
 - **`force_sso`** (`1` or `0`):
+  - Neither applies to a site without `sso_issuer`: with no identity provider to sign in through, the guard holds no one to it, and every user signs in as without the app.
   - `1`, the default when the key is absent: only the identity provider opens a web session, apart from the break-glass account. See [Closing the Other Sign-In Paths](#4-closing-the-other-sign-in-paths).
   - `0`: For a site whose users include people the identity provider does not know. Others may use a password or email link, but a User bound to the identity provider, or holding System Manager, UCM Administrator or UCM Data Manager, is still refused any session the identity provider did not open. That includes Administrator, on a development or demo site too: use `bench browse`, or name the account in `sso_break_glass_user`.
 - **`sso_issuer`** (required): Pinned issuer URL, exactly as the `iss` claim and the discovery document give it. Sign-in is refused without it. The authorization, token and key endpoints all come from this issuer's discovery document, whatever the Social Login Key says.

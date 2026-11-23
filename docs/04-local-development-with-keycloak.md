@@ -21,7 +21,7 @@ Production has one address for everyone and needs none of this.
 
 ## 2. In the dev container
 
-Add the app to `development/apps.json`, and fetch it with `./get-apps.sh`. Install it on a site that already has `force_sso` at `0`, if the site is to keep password logins: without the key the app treats the site as forced, and install turns the email link off, turns sign-ups off and expires pending invitations.
+Add the app to `development/apps.json`, and fetch it with `./get-apps.sh`. A site without `sso_issuer` keeps its password logins: the guard holds no one to the identity provider until the issuer is set. Set `force_sso` to `0` before setting the issuer if the site is to keep them after: without the key the app treats the site as forced, and the next migrate turns the email link off, turns sign-ups off and expires pending invitations.
 
 ```bash
 bench --site dev.localhost set-config force_sso 0

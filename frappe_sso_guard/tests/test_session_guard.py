@@ -17,6 +17,10 @@ class TestSessionGuard(unittest.TestCase):
 		log_error = patch.object(frappe, "log_error")
 		log_error.start()
 		self.addCleanup(log_error.stop)
+		# A site with its identity provider: without one, the guard holds no one to it
+		issuer = patch.dict(frappe.conf, {"sso_issuer": "https://idp.example.org/realms/test"})
+		issuer.start()
+		self.addCleanup(issuer.stop)
 
 	def tearDown(self):
 		frappe.flags.oidc_session_authorized = False
