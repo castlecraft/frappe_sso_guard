@@ -152,7 +152,7 @@ On Keycloak, `acr` also falls when a sign-in reuses an existing Keycloak session
 A job disables in Frappe each bound User the identity provider has disabled or removed. It does not delete them, so their records and audit trail stay, and it ends their sessions.
 
 1. Create a read-only credential at the identity provider, and put it in the site config:
-   - Keycloak: a client with a service account holding `view-users`.
+   - Keycloak: a client with a service account holding `view-users`. From Keycloak 26.8.2, also add the `kc-admin-api` client scope to it as a default scope: the Admin REST API now refuses a token without it, with a 401, and reconciliation stops.
    - Entra ID: an application with the Graph application permission `User.Read.All`.
 2. Turn on **Enable Reconciliation** in SSO Identity Settings.
 3. Use **Run Reconciliation** on that page, or set **Reconciliation Schedule**: Every 15 Minutes, Hourly or Daily.

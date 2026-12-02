@@ -236,7 +236,7 @@ A missing groups claim counts as empty and can remove access to all mapped teams
 
 #### Disable accounts that have left the directory
 
-1. Give the directory reader `view-users` in Keycloak or Microsoft Graph application permission `User.Read.All` for Entra. Store `sso_directory_client_id` and `sso_directory_client_secret` in the site configuration.
+1. Give the directory reader `view-users` in Keycloak, and from Keycloak 26.8.2 the `kc-admin-api` client scope as a default scope, or Microsoft Graph application permission `User.Read.All` for Entra. Store `sso_directory_client_id` and `sso_directory_client_secret` in the site configuration.
 2. In **SSO Identity Settings**, select **Enable Reconciliation**, save, and choose **Run Reconciliation** for a manual run. For recurring checks, choose **Every 15 Minutes**, **Hourly**, or **Daily**.
 3. Enable the site scheduler with `bench --site <site> enable-scheduler` and ensure background workers are running. Review the result in **SSO Identity Assignment Log**.
 

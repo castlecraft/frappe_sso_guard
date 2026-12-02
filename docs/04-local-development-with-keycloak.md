@@ -64,7 +64,7 @@ Open `http://dev.localhost:8000/login` and use **Login with keycloak_local**, or
 
 `sso.active` is in the group `/ucm/caseworkers`, and the others are in none. To try [Team Membership](02-configuration-and-deployment.md#12-team-membership), set **Identity Provider Group** on a UCM Team to that path and turn the setting on.
 
-The realm also holds `frappe-sso-guard-directory`, a service account with only `view-users`, which reconciliation uses.
+The realm also holds `frappe-sso-guard-directory`, a service account with only `view-users`, which reconciliation uses. It has the `kc-admin-api` client scope, which the Admin REST API requires from Keycloak 26.8.2; an older Keycloak ignores the scope's name on import.
 
 ## 4. The test
 
@@ -91,6 +91,8 @@ bin/kc.sh start-dev --http-port=8080
 Add `--http-management-port` with a free port if the bench's realtime server holds 9000. The bench and the browser then share `localhost:8080`, so no forwarder is needed. Set `KEYCLOAK_PASSWORD` to the same password and go on from `setup_keycloak`.
 
 ## 6. What Keycloak showed
+
+- **From Keycloak 26.8.2 the Admin REST API refuses a token without the `kc-admin-api` client scope**, with a 401, under CVE-2026-19688. The directory reader's token had `view-users` and was refused all the same, so reconciliation stopped. The test realm's directory client now has the scope as a default; Keycloak 26.8.1 and older ignore its name on import.
 
 - **Someone in no group gets no `groups` claim at all**, not an empty list.
 - **Logging out takes two clicks.** Keycloak asks "Do you want to log out?", because the request carries no ID token and the app does not keep one.
