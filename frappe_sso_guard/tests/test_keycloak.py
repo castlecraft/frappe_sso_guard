@@ -20,7 +20,7 @@ from frappe_sso_guard.api import callback
 from frappe_sso_guard.guard import login_page, session_guard
 from frappe_sso_guard.services import idp, team_membership
 from frappe_sso_guard.tasks.reconciliation import reconcile_users
-from frappe_sso_guard.tests.utils import remove_traces_of_deleted, remove_traces_of_deleted_users
+from frappe_sso_guard.tests.utils import delete_user, remove_traces_of_deleted, remove_traces_of_deleted_users
 
 KEYCLOAK_URL = os.environ.get("KEYCLOAK_URL", commands.KEYCLOAK_DEFAULT_URL).rstrip("/")
 REALM = "frappe-sso-guard-test"
@@ -268,8 +268,11 @@ class TestKeycloak(IntegrationTestCase):
 			"SSO Identity Assignment Log",
 			{"user": ("is", "not set"), "event_type": "Session Refused", "creation": (">=", self.started)},
 		)
+		# Committed first: a deadlock deleting a user rolls back the transaction, and with it these.
+		# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- reviewed: the test committed these records for the requests to see them.
+		frappe.db.commit()
 		for email in USERS:
-			frappe.delete_doc_if_exists("User", email, force=1)
+			delete_user(email, force=True)
 		remove_traces_of_deleted_users(USERS)
 		frappe.delete_doc_if_exists("Social Login Key", PROVIDER_KEY, force=1)
 		remove_traces_of_deleted("Social Login Key", (PROVIDER_KEY,))
