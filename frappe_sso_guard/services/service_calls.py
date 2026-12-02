@@ -107,4 +107,7 @@ def _request_token(issuer: str, client_id: str, client_secret: str, audience: st
 		token_endpoint = get_openid_configuration(issuer)["token_endpoint"]
 	except requests.RequestException as e:
 		raise TokenRequestError(f"The identity provider could not be reached: {type(e).__name__}") from None
+	except ValueError:
+		# A document naming another issuer, or lacking an endpoint: no token may be asked of it.
+		raise TokenRequestError("The identity provider's discovery document is not usable") from None
 	return request_client_credentials_token(token_endpoint, client_id, client_secret, scope)

@@ -181,6 +181,17 @@ class TestServiceCalls(CallingInstance, IntegrationTestCase):
 				# Nor in a logged traceback, which would print a chained cause.
 				self.assertNotIn(CLIENT_SECRET, "".join(traceback.format_exception(refused.exception)))
 
+	def test_an_unusable_discovery_document_is_a_token_request_error(self):
+		for failure in (
+			ValueError("The discovery document names another issuer than the pinned one"),
+			requests.ConnectionError("unreachable"),
+		):
+			with self.subTest(failure=failure):
+				with patch.object(service_calls, "get_openid_configuration", side_effect=failure):
+					with self.assertRaises(TokenRequestError):
+						get_service_token(SERVICE_AUDIENCE)
+		self.assertEqual(self.idp.requests, [])
+
 	def test_call_carries_the_token_and_keeps_the_callers_own_headers(self):
 		reply = call_instance(
 			"POST", f"{PEER_URL}/api/method/ping", SERVICE_AUDIENCE, headers={"X-Test": "1"}, json={"a": 1}

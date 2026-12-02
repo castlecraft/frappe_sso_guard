@@ -80,6 +80,15 @@ def test_a_refusal_does_not_repeat_the_secret(token_endpoint):
 	assert SECRET not in "".join(traceback.format_exception(refused.value))
 
 
+def test_an_unusable_discovery_document_is_a_token_request_error(mocker, token_endpoint):
+	mocker.patch.object(
+		service_calls, "get_openid_configuration", side_effect=ValueError("names another issuer")
+	)
+	with pytest.raises(TokenRequestError):
+		get_service_token("peer")
+	token_endpoint.assert_not_called()
+
+
 def test_a_401_replaces_the_token_once(mock_frappe, mocker, token_endpoint):
 	request = mocker.patch.object(service_calls.requests, "request")
 	request.side_effect = [mocker.Mock(status_code=401), mocker.Mock(status_code=401)]
