@@ -79,7 +79,7 @@ jobs:
           echo "::add-mask::$KC_BOOTSTRAP_ADMIN_PASSWORD"
           docker run --detach --name keycloak --publish 127.0.0.1:18080:8080 \
             --env KC_BOOTSTRAP_ADMIN_USERNAME=admin --env KC_BOOTSTRAP_ADMIN_PASSWORD \
-            quay.io/keycloak/keycloak:26.6.0 start-dev
+            quay.io/keycloak/keycloak:26.8.2-3 start-dev
           issuer_host=http://127.0.0.1:18080
           curl --fail --silent --show-error --output /dev/null \
             --retry 45 --retry-all-errors --retry-delay 2 --max-time 5 \
@@ -117,4 +117,27 @@ jobs:
           bench --site test-site.localhost install-app frappe_sso_guard
           bench --site test-site.localhost set-config allow_tests true
           : "${KEYCLOAK_PASSWORD:?Keycloak test credentials are required}"
+
+          # A second instance for test_two_instances: its own site and database, served over HTTP, pinned to
+          # the realm and audience that test creates.
+          bench new-site peer-site.localhost \
+            --db-type mariadb \
+            --db-host 127.0.0.1 \
+            --db-root-username root \
+            --db-root-password root \
+            --admin-password admin \
+            --no-mariadb-socket
+          bench --site peer-site.localhost install-app frappe_sso_guard
+          bench --site peer-site.localhost set-config sso_issuer "$KEYCLOAK_URL/realms/frappe-sso-guard-peer"
+          bench --site peer-site.localhost set-config sso_service_token_audience frappe-peer-instance
+          nohup bench --site peer-site.localhost serve --port 8001 --noreload > ~/peer-site.log 2>&1 &
+          curl --fail --silent --show-error --output /dev/null \
+            --retry 30 --retry-all-errors --retry-delay 2 --max-time 5 \
+            http://127.0.0.1:8001/api/method/ping
+          export SSO_PEER_SITE=peer-site.localhost SSO_PEER_URL=http://127.0.0.1:8001
+
           bench --site test-site.localhost run-tests --app frappe_sso_guard
+
+      - name: Show the second instance's log
+        if: failure()
+        run: tail -n 200 ~/peer-site.log || true
