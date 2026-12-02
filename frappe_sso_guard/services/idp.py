@@ -32,6 +32,11 @@ def get_provider_key() -> str | None:
 	)
 
 
+def get_idp_type() -> str:
+	"""Keycloak, Entra ID or Generic OIDC: the claims each one puts in its tokens differ."""
+	return frappe.db.get_single_value("SSO Identity Settings", "idp_type") or "Keycloak"
+
+
 def get_session_max_hours_limit() -> int:
 	"""The longest session the site allows. Only the server can raise it; a System Manager can shorten it."""
 	conf = frappe.conf or {}
