@@ -14,6 +14,7 @@ import frappe
 import requests
 
 from frappe_sso_guard.services.idp import (
+	ENTRA_ID,
 	SSONotConfiguredError,
 	TokenRequestError,
 	get_idp_type,
@@ -106,7 +107,7 @@ def get_token_cache_key(issuer: str, client_id: str, audience: str) -> str:
 
 
 def _request_token(issuer: str, client_id: str, client_secret: str, audience: str) -> tuple[str, int]:
-	if get_idp_type() == "Entra ID":
+	if get_idp_type() == ENTRA_ID:
 		# Entra ID issues a token for an application's permissions as a whole, named by its .default scope.
 		scope = audience if audience.endswith(ENTRA_SCOPE_SUFFIX) else f"{audience}{ENTRA_SCOPE_SUFFIX}"
 	else:

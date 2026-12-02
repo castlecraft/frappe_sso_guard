@@ -9,6 +9,7 @@ from frappe.auth import validate_ip_address
 from frappe_sso_guard.guard.session_guard import holds_admin_role, is_break_glass_user
 from frappe_sso_guard.services.idp import (
 	CLOCK_SKEW_SECONDS,
+	ENTRA_ID,
 	REQUIRED_CLAIMS,
 	SIGNING_ALGORITHMS,
 	get_idp_type,
@@ -16,7 +17,6 @@ from frappe_sso_guard.services.idp import (
 	get_openid_configuration,
 )
 
-ENTRA_ID = "Entra ID"
 # A v1.0 token names its client in appid, not azp, and has another issuer than the pinned v2.0 one,
 # so a v1.0 token never reaches the checks below.
 ENTRA_ACCESS_TOKEN_VERSION = "2.0"

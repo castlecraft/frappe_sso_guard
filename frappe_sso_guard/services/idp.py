@@ -18,6 +18,7 @@ CLOCK_SKEW_SECONDS = 60
 HTTP_TIMEOUT_SECONDS = 10
 JWKS_CACHE: dict[str, PyJWKClient] = {}
 DEFAULT_SESSION_MAX_HOURS_LIMIT = 12
+ENTRA_ID = "Entra ID"
 
 
 class SSONotConfiguredError(Exception):

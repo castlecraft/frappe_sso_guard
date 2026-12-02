@@ -7,6 +7,7 @@ import frappe
 import requests
 
 from frappe_sso_guard.services.idp import (
+	ENTRA_ID,
 	HTTP_TIMEOUT_SECONDS,
 	SSONotConfiguredError,
 	TokenRequestError,
@@ -99,7 +100,7 @@ class DirectoryClient:
 		if self.access_token:
 			return self.access_token
 
-		scope = GRAPH_SCOPE if self.idp_type == "Entra ID" else None
+		scope = GRAPH_SCOPE if self.idp_type == ENTRA_ID else None
 		try:
 			self.access_token, _lifetime = request_client_credentials_token(
 				self.token_endpoint, self.client_id, self.client_secret, scope
