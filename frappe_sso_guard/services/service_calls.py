@@ -14,10 +14,11 @@ import frappe
 import requests
 
 from frappe_sso_guard.services.idp import (
-	HTTP_TIMEOUT_SECONDS,
 	SSONotConfiguredError,
+	TokenRequestError,
 	get_idp_type,
 	get_openid_configuration,
+	request_client_credentials_token,
 )
 
 TOKEN_CACHE_PREFIX = "sso_service_token"
@@ -26,10 +27,6 @@ TOKEN_CACHE_PREFIX = "sso_service_token"
 EXPIRY_MARGIN_SECONDS = 60
 CALL_TIMEOUT_SECONDS = 30
 ENTRA_SCOPE_SUFFIX = "/.default"
-
-
-class ServiceTokenError(Exception):
-	"""The identity provider issued no token for this instance's service, so no call can be made."""
 
 
 def get_service_token(audience: str) -> str:
@@ -107,32 +104,7 @@ def _request_token(issuer: str, client_id: str, client_secret: str, audience: st
 		scope = audience
 
 	try:
-		response = requests.post(
-			get_openid_configuration(issuer)["token_endpoint"],
-			data={
-				"grant_type": "client_credentials",
-				"client_id": client_id,
-				"client_secret": client_secret,
-				"scope": scope,
-			},
-			timeout=HTTP_TIMEOUT_SECONDS,
-		)
+		token_endpoint = get_openid_configuration(issuer)["token_endpoint"]
 	except requests.RequestException as e:
-		# Without the cause: its text can carry the request, and a logged traceback would print it.
-		raise ServiceTokenError(f"The identity provider could not be reached: {type(e).__name__}") from None
-
-	if response.status_code != 200:
-		raise ServiceTokenError(f"The identity provider refused the credential: {response.status_code}")
-	try:
-		body = response.json()
-	except ValueError:
-		raise ServiceTokenError("The identity provider's answer is not JSON") from None
-
-	token = body.get("access_token") if isinstance(body, dict) else None
-	if not isinstance(token, str) or not token:
-		raise ServiceTokenError("The identity provider returned no access token")
-	try:
-		lifetime = int(body.get("expires_in") or 0)
-	except TypeError, ValueError:
-		lifetime = 0
-	return token, lifetime
+		raise TokenRequestError(f"The identity provider could not be reached: {type(e).__name__}") from None
+	return request_client_credentials_token(token_endpoint, client_id, client_secret, scope)

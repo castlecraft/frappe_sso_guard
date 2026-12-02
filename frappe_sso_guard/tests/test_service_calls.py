@@ -13,10 +13,9 @@ from frappe.tests import IntegrationTestCase
 from frappe.tests.test_api import make_request
 
 from frappe_sso_guard.services import service_calls
-from frappe_sso_guard.services.idp import SSONotConfiguredError
+from frappe_sso_guard.services.idp import SSONotConfiguredError, TokenRequestError
 from frappe_sso_guard.services.service_calls import (
 	EXPIRY_MARGIN_SECONDS,
-	ServiceTokenError,
 	call_instance,
 	get_service_token,
 )
@@ -176,7 +175,7 @@ class TestServiceCalls(CallingInstance, IntegrationTestCase):
 			_reply(200, ["not", "an", "object"]),
 		):
 			with self.subTest(reply=reply), patch.object(service_calls.requests, "post", side_effect=[reply]):
-				with self.assertRaises(ServiceTokenError) as refused:
+				with self.assertRaises(TokenRequestError) as refused:
 					get_service_token(SERVICE_AUDIENCE)
 				self.assertNotIn(CLIENT_SECRET, str(refused.exception))
 				# Nor in a logged traceback, which would print a chained cause.

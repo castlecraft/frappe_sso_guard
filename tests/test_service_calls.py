@@ -7,8 +7,8 @@ import pytest
 import requests
 
 from frappe_sso_guard.services import service_calls
-from frappe_sso_guard.services.idp import SSONotConfiguredError
-from frappe_sso_guard.services.service_calls import ServiceTokenError, call_instance, get_service_token
+from frappe_sso_guard.services.idp import SSONotConfiguredError, TokenRequestError
+from frappe_sso_guard.services.service_calls import call_instance, get_service_token
 
 ISSUER = "https://keycloak.example.org/realms/frappe"
 TOKEN_ENDPOINT = ISSUER + "/protocol/openid-connect/token"
@@ -70,11 +70,11 @@ def test_without_a_secret_nothing_is_asked(mock_frappe, token_endpoint):
 
 def test_a_refusal_does_not_repeat_the_secret(token_endpoint):
 	token_endpoint.return_value.status_code = 401
-	with pytest.raises(ServiceTokenError) as refused:
+	with pytest.raises(TokenRequestError) as refused:
 		get_service_token("peer")
 	assert SECRET not in str(refused.value)
 	token_endpoint.side_effect = requests.ConnectionError(SECRET)
-	with pytest.raises(ServiceTokenError) as refused:
+	with pytest.raises(TokenRequestError) as refused:
 		get_service_token("peer")
 	assert SECRET not in str(refused.value)
 	assert SECRET not in "".join(traceback.format_exception(refused.value))

@@ -1,6 +1,7 @@
 # Copyright (c) 2026, International Committee of the Red Cross and contributors
 # For license information, please see license.txt
 
+import traceback
 from unittest.mock import MagicMock
 
 import pytest
@@ -106,9 +107,17 @@ def test_refused_credential_is_an_error(http):
 
 
 def test_unreachable_provider_is_an_error(http):
-	http.get.side_effect = requests.ConnectionError()
-	with pytest.raises(DirectoryError):
+	http.get.side_effect = requests.ConnectionError("https://idp.example.com/admin?secret-in-url")
+	with pytest.raises(DirectoryError) as refused:
 		keycloak().get_account_status("subject")
+	assert "secret-in-url" not in "".join(traceback.format_exception(refused.value))
+
+
+def test_unreachable_token_endpoint_is_an_error(http):
+	http.post.side_effect = requests.ConnectionError("https://t/token?secret-in-url")
+	with pytest.raises(DirectoryError) as refused:
+		keycloak().get_account_status("subject")
+	assert "secret-in-url" not in "".join(traceback.format_exception(refused.value))
 
 
 def test_missing_credential_is_refused(http, mock_frappe):
