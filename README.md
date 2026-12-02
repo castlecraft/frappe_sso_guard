@@ -16,7 +16,7 @@ Read the [illustrated user guide](#user-guide) below, or download the [standalon
 - **Single Logout**: Logging out of Frappe also ends the identity provider's session.
 - **Reconciliation**: Disables Users the identity provider has disabled or removed, by hand or on a schedule, and stops if the answer looks wrong.
 - **API Key Controls**: Keys only for flagged Users held to the VPN, logged, and checked daily against the identity provider.
-- **Keycloak service accounts** can call the Frappe API with a client-credentials access token after a System Manager maps the service identity to a dedicated User. [Setup and verification](docs/02-configuration-and-deployment.md#13-keycloak-service-accounts)
+- **Service accounts and calls between instances**: A Keycloak or Entra ID client calls the Frappe API with a client-credentials access token, as the dedicated User a System Manager maps it to, and an instance calls another with a token of its own. [Setup](docs/02-configuration-and-deployment.md#13-service-accounts-and-calls-between-instances)
 - **Append-Only Audit**: Every event in a log nothing clears, and as a structured line for the SOC.
 
 ---
@@ -62,6 +62,8 @@ bench --site <site-name> run-tests --app frappe_sso_guard
 bench --site <site-name> run-tests --app frappe_sso_guard --test-category unit
 ```
 
+`test_keycloak.py` and `test_two_instances.py` run against a real Keycloak when `KEYCLOAK_PASSWORD` is set, with `KEYCLOAK_URL` pointing at it, and skip otherwise. The second also needs another site served over HTTP, named in `SSO_PEER_SITE` and `SSO_PEER_URL`: see [Two instances](docs/04-local-development-with-keycloak.md#two-instances).
+
 **Pytest tests** live in `tests/` at the repository root. Frappe is mocked, so they need no site, database or network. Run them from the app's folder with the bench's Python:
 
 ```bash
@@ -83,6 +85,7 @@ This app is still being built. Check the following before relying on it.
 
 - **Changing `force_sso`**: it runs no code, so run `bench migrate` after setting it to 1 on a running site. See [Closing the Other Sign-In Paths](docs/02-configuration-and-deployment.md#4-closing-the-other-sign-in-paths).
 - **Break-glass account**: the password form stays reachable at `/login?break-glass=1` while an account is named in `sso_break_glass_user`, though only that account can get through it.
+- **Entra ID service tokens**: only v2.0 access tokens are accepted, so the receiving application's registration must set `requestedAccessTokenVersion` to 2.
 - **Absolute session end**: it covers sessions the callback opens, and an open socket.io connection keeps receiving events after its session ends. See [Absolute Session End](docs/01-architecture-and-design.md#4-absolute-session-end).
 
 ### Not confirmed yet
@@ -93,8 +96,9 @@ This app is still being built. Check the following before relying on it.
 
 ### Testing
 
-- Keycloak: `tests/test_keycloak.py` passes against the real Keycloak 26.8.1 container image and against 26.8.1 and 26.6.0 from the zip, and runs against Keycloak 26.6.0 in the Full Server Tests pull-request job. In ICRC's public dev container template, on Frappe 16.35.0 with its Keycloak 26.8.1, all 200 Frappe tests pass with none skipped, as do the 117 pytest tests and a sign-in through a real browser; ICRC's own stack built from that template has not been tried. See [Local Development with Keycloak](docs/04-local-development-with-keycloak.md).
-- Entra ID: tested only against a mock. Nothing has been tried against a real tenant.
+- Keycloak: `test_keycloak.py` and `test_two_instances.py` pass against Keycloak 26.8.2 from the zip, and run against Keycloak 26.8.2 in the Full Server Tests pull-request job, with a second site for the two instances. `test_keycloak.py` also passed against the Keycloak 26.8.1 container image and 26.8.1 and 26.6.0 from the zip. In ICRC's public dev container template, on Frappe 16.35.0 with its Keycloak 26.8.1, all 200 Frappe tests pass with none skipped, as do the 117 pytest tests and a sign-in through a real browser; ICRC's own stack built from that template has not been tried. See [Local Development with Keycloak](docs/04-local-development-with-keycloak.md).
+- Entra ID: tested only against a mock, for sign-in and service tokens alike. Nothing has been tried against a real tenant.
+- Secret rotation for calls between instances: the app reads the secret from the site configuration, but a vault writing it there has not been tried.
 - `setup_dex` has no tests.
 - The pytest suite does not yet cover `api/callback.py` or `services/user_matching.py`; the Frappe suite tests the callback.
 - The Frappe tests create users, so they fail with `Throttled` on a site that has just created more than 60 in the last hour, as a volume load does.
@@ -244,7 +248,7 @@ The job disables bound Frappe users who were disabled or removed by the provider
 
 ### Give a service access to the Frappe API
 
-Use the Keycloak client-credentials flow when another system calls Frappe without a person signing in. This feature ships on `feat/keycloak-service-accounts`. The site operator must deploy a build containing it and run `bench --site <site> migrate` before enabling it.
+Use the client-credentials flow when another system, or another Frappe instance, calls Frappe without a person signing in. The steps below use Keycloak; for Entra ID, see [Service accounts and calls between instances](docs/02-configuration-and-deployment.md#13-service-accounts-and-calls-between-instances). On an existing site, run `bench --site <site> migrate` before enabling it.
 
 #### 1. Create the machine client in Keycloak
 
@@ -293,14 +297,14 @@ Leaving the service-token audience empty keeps inbound service tokens off. The i
 
 | Frappe field | Example or source |
 | --- | --- |
-| Keycloak Client ID | `ucm-integration` (the access token’s `azp`) |
+| Client ID | `ucm-integration` (the access token’s `azp`) |
 | Service Account Subject | The ID copied from the Keycloak service-account user (`sub`) |
 | Frappe Integration User | `ucm-integration@example.org` on this site |
 | Enabled | Check and save. Frappe fills in **Keycloak Realm Issuer**. |
 
 Frappe matches the signed issuer, client ID and subject. The token’s email is optional.
 
-![Enabled service mapping showing the Keycloak client ID, the service account subject, its realm issuer and the dedicated Frappe user](docs/images/user-guide/service-account-mapping.png)
+![Enabled service mapping showing the client ID, the service account subject, the issuer and the dedicated Frappe user](docs/images/user-guide/service-account-mapping.png)
 
 In this example, tokens for `ucm-reporting` map to `reporting-guide@example.org`. The signed subject binds the identity even if its email changes.
 
@@ -325,6 +329,66 @@ http://localhost:18735/api/method/frappe.auth.get_logged_user
 **Test revocation.** Disable the test mapping, save, and repeat the GET with the same unexpired token. Expect HTTP 401. Re-enable the mapping after the exercise. Disabling the mapped Frappe user also revokes access.
 
 If Keycloak rejects the POST, check the realm, client ID, secret and service-account setting. If Frappe rejects the GET with 401, check the issuer, audience, subject, expiry, enabled mapping, user eligibility and IP restrictions. A 403 on a business operation calls for checking the mapped user's roles and permissions.
+
+#### 5. Call another Frappe instance
+
+When this site calls another Frappe site, it uses a client of its own at the identity provider, and the other site maps that client as above.
+
+1. In Keycloak, create the calling site's client as in step 1. Under **Client scopes → Create client scope**, create a scope named after the other site's `sso_service_token_audience`, add an **Audience** mapper with that value to it, and add the scope to the calling client as an **Optional** client scope.
+2. On the other site, map the calling client in **SSO Service Account** as in step 3.
+3. Put the calling client's credentials in this site's configuration, where the vault writes the rotated secret:
+
+```bash
+bench --site <site> set-config sso_service_client_id <client id>
+bench --site <site> set-config sso_service_client_secret <client secret>
+```
+
+4. Call the other site, naming it by its audience:
+
+```python
+from frappe_sso_guard.services.service_calls import call_instance
+
+reply = call_instance("GET", "https://other.example.org/api/method/frappe.auth.get_logged_user", "frappe-other")
+```
+
+The token is kept for the site until 60 seconds before it expires. If the other site answers 401, the token is replaced and the request sent once more. With Entra ID, the app asks for `<audience>/.default` instead of a client scope.
+
+#### Verify the call
+
+Run these where both sites reach the identity provider at the address of the issuer they pin, such as inside the dev container: Keycloak names its issuer after the address it is called on.
+
+1. In the calling site's console, ask the other site who you are:
+
+```bash
+bench --site <calling site> console
+```
+
+```python
+from frappe_sso_guard.services.service_calls import call_instance
+
+call_instance("GET", "<other site URL>/api/method/frappe.auth.get_logged_user", "<audience>").json()
+```
+
+**Expected result** · `{'message': '<the user the other site maps the client to>'}`.
+
+2. Check that the other site refuses what it should. Each check expects HTTP 401. Some send a token by hand, taken from the token endpoint:
+
+```bash
+curl -s <issuer>/protocol/openid-connect/token -d grant_type=client_credentials \
+  -d client_id=<client id> -d client_secret=<client secret> -d scope=<audience>
+```
+
+```bash
+curl -s -H "Authorization: Bearer <access_token>" <other site URL>/api/method/frappe.auth.get_logged_user
+```
+
+| Check | How |
+| --- | --- |
+| A token for another audience | Create a second client scope as in step 1, such as `frappe-other` with its own Audience mapper, and add it to the calling client as Optional. Call with that audience: `call_instance(...).status_code` is 401 |
+| A disabled mapping | Clear **Enabled** on the other site's SSO Service Account and call again. Enable it again afterwards |
+| An expired token | Under the calling client's **Advanced** tab, set **Access Token Lifespan** to 1 second. Take a token by hand, wait 65 seconds, then send it by hand: the other site allows 60 seconds for clock skew. Set the lifespan back to the realm's afterwards |
+
+`call_instance` replaces a refused token once, so it recovers from an expired token by itself; that is why the expired one is sent by hand.
 
 ### Manage API keys, reports and the audit log
 
