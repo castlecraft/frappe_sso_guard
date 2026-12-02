@@ -202,6 +202,11 @@ class TestServiceCalls(CallingInstance, IntegrationTestCase):
 		self.assertEqual(sent["json"], {"a": 1})
 		self.assertEqual(sent["timeout"], service_calls.CALL_TIMEOUT_SECONDS)
 
+	def test_call_takes_no_request_argument_that_could_replace_its_token(self):
+		with self.assertRaises(TypeError):
+			call_instance("GET", PEER_URL + WHOAMI, SERVICE_AUDIENCE, auth=("user", "password"))
+		self.assertEqual(self.sent, [])
+
 	def test_a_refused_token_is_replaced_once(self):
 		self.replies = [_reply(401), _reply(200)]
 		reply = call_instance("GET", PEER_URL + WHOAMI, SERVICE_AUDIENCE)

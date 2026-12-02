@@ -52,26 +52,36 @@ def get_service_token(audience: str) -> str:
 	return token
 
 
-def call_instance(method: str, url: str, audience: str, **kwargs: Any) -> requests.Response:
-	"""Sends a request to another instance with this instance's service token, as requests.request does.
+def call_instance(
+	method: str,
+	url: str,
+	audience: str,
+	*,
+	params: dict[str, Any] | None = None,
+	json: Any = None,
+	data: dict[str, Any] | str | bytes | None = None,
+	headers: dict[str, str] | None = None,
+	timeout: float = CALL_TIMEOUT_SECONDS,
+) -> requests.Response:
+	"""Sends a request to another instance with this instance's service token.
 
 	If the other instance answers 401, the token is replaced and the request sent once more: the
 	identity provider may have revoked it or rotated its keys before it expired. A second 401 is
-	returned as it is. The request is sent twice in that case, so a body must be data or json, not a
-	stream.
+	returned as it is. The request is sent twice in that case, so data must not be a stream.
 	"""
-	kwargs.setdefault("timeout", CALL_TIMEOUT_SECONDS)
-	response = _send(method, url, get_service_token(audience), kwargs)
+
+	def send() -> requests.Response:
+		token_headers = {**(headers or {}), "Authorization": f"Bearer {get_service_token(audience)}"}
+		return requests.request(
+			method, url, params=params, json=json, data=data, headers=token_headers, timeout=timeout
+		)
+
+	response = send()
 	if response.status_code == 401:
 		issuer, client_id, _client_secret = _get_service_identity()
 		frappe.cache.delete_value(get_token_cache_key(issuer, client_id, audience))
-		response = _send(method, url, get_service_token(audience), kwargs)
+		response = send()
 	return response
-
-
-def _send(method: str, url: str, token: str, kwargs: dict[str, Any]) -> requests.Response:
-	headers = {**(kwargs.get("headers") or {}), "Authorization": f"Bearer {token}"}
-	return requests.request(method, url, **{**kwargs, "headers": headers})
 
 
 def _get_service_identity() -> tuple[str, str, str]:
