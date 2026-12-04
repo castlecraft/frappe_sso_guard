@@ -152,7 +152,7 @@ On Keycloak, `acr` also falls when a sign-in reuses an existing Keycloak session
 A job disables in Frappe each bound User the identity provider has disabled or removed. It does not delete them, so their records and audit trail stay, and it ends their sessions.
 
 1. Create a read-only credential at the identity provider, and put it in the site config:
-   - Keycloak: a client with a service account holding `view-users`.
+   - Keycloak: a client with a service account holding `view-users`. From Keycloak 26.8.2, also add the `kc-admin-api` client scope to it as a default scope: the Admin REST API now refuses a token without it, with a 401, and reconciliation stops.
    - Entra ID: an application with the Graph application permission `User.Read.All`.
 2. Turn on **Enable Reconciliation** in SSO Identity Settings.
 3. Use **Run Reconciliation** on that page, or set **Reconciliation Schedule**: Every 15 Minutes, Hourly or Daily.
@@ -231,7 +231,11 @@ Each change is logged as **Team Added** or **Team Removed**, with the team, the 
 - The changes are in the SSO Identity Assignment Log, kept as the rest of it is, and not in the Team's version history.
 - Entra ID's Graph lookup for too many groups is not built, so those people are refused.
 
-## 13. Keycloak service accounts
+## 13. Service accounts and calls between instances
+
+A system, or another Frappe instance, calls the Frappe API with a client-credentials access token from the identity provider, and Frappe treats it as a dedicated User a System Manager has mapped to that client.
+
+### Receiving calls, from Keycloak
 
 After updating an existing site, run `bench --site <site> migrate` to install the mapping DocType before enabling service tokens.
 
@@ -242,3 +246,34 @@ After updating an existing site, run `bench --site <site> migrate` to install th
 
 The mapping uses the signed issuer, client ID and subject. Email is optional. Disabling the mapping or Frappe User denies subsequent requests, including requests with an unexpired token. If Keycloak recreates the service account, verify its new subject and update the mapping. Keycloak client secrets stay with the caller.
 
+### Receiving calls, from Entra ID
+
+1. Register the receiving instance as an application. In its manifest, set `requestedAccessTokenVersion` to `2`. The app accepts v2.0 access tokens only: their issuer is the pinned `https://login.microsoftonline.com/<tenant-id>/v2.0` and their client is in `azp`. A v1.0 token has another issuer and is ignored.
+2. Give the receiving application an app role, and grant it to each calling application as an application permission, with admin consent.
+3. In the site's configuration, set `sso_service_token_audience` to the receiving application's **Application (client) ID**, which v2.0 tokens carry in `aud`. Set **Identity Provider Type** to Entra ID in SSO Identity Settings.
+4. Map each calling application in **SSO Service Account**: its Application (client) ID as the Client ID, and the `sub` of one of its tokens as the subject.
+
+Entra ID marks no access token with a type, so the app tells a token issued to an application from one issued for a person by its claims: it refuses a token with `scp`, the delegated scopes, or with an `idtyp` other than `app` where the registration emits that optional claim. Entra ID is tested against a mock only.
+
+### Calling another instance
+
+The calling instance holds a client of its own at the identity provider, in its site configuration, where the vault writes the rotated secret:
+
+```bash
+bench --site <site> set-config sso_service_client_id <client id>
+bench --site <site> set-config sso_service_client_secret <secret>
+```
+
+`sso_issuer` is the same pinned issuer as for sign-in. A call names the instance it is for by that instance's `sso_service_token_audience`:
+
+```python
+from frappe_sso_guard.services.service_calls import call_instance
+
+reply = call_instance("GET", "https://other.example.org/api/method/frappe.auth.get_logged_user", "frappe-other")
+```
+
+- **Keycloak** puts an audience in a token through a client scope. Give the calling client an optional client scope named after the audience, with an **Audience** mapper that adds it to access tokens; the app asks for that scope.
+- **Entra ID**: the app asks for `<audience>/.default`. Use the receiving application's Application (client) ID as the audience on both sides.
+- The token is kept for the site until 60 seconds before it expires. If the other instance answers 401, the token is replaced and the request sent once more, so a body must be data or JSON, not a stream.
+- A rotated secret is read from the site configuration at the next token request, once Frappe has reloaded it. A token already held stays valid until it expires.
+- The call carries the calling instance's own identity only. Calls made for a user, idempotency, queueing and what to do while the other instance is down are left to the callers.

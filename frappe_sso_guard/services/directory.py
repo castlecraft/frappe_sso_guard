@@ -1,16 +1,18 @@
 # Copyright (c) 2026, International Committee of the Red Cross and contributors
 # For license information, please see license.txt
 
-from typing import Any
 from urllib.parse import quote
 
 import frappe
 import requests
 
 from frappe_sso_guard.services.idp import (
+	ENTRA_ID,
 	HTTP_TIMEOUT_SECONDS,
 	SSONotConfiguredError,
+	TokenRequestError,
 	get_openid_configuration,
+	request_client_credentials_token,
 )
 
 ACCOUNT_ACTIVE = "Active"
@@ -91,25 +93,18 @@ class DirectoryClient:
 				timeout=HTTP_TIMEOUT_SECONDS,
 			)
 		except requests.RequestException as e:
-			raise DirectoryError(f"The identity provider could not be reached: {type(e).__name__}") from e
+			# Without the cause, as for the token: its text can carry the request.
+			raise DirectoryError(f"The identity provider could not be reached: {type(e).__name__}") from None
 
 	def _get_access_token(self) -> str:
 		if self.access_token:
 			return self.access_token
 
-		data: dict[str, Any] = {
-			"grant_type": "client_credentials",
-			"client_id": self.client_id,
-			"client_secret": self.client_secret,
-		}
-		if self.idp_type == "Entra ID":
-			data["scope"] = GRAPH_SCOPE
-
-		response = requests.post(self.token_endpoint, data=data, timeout=HTTP_TIMEOUT_SECONDS)
-		if response.status_code != 200:
-			raise DirectoryError(f"The identity provider refused the credential: {response.status_code}")
-
-		self.access_token = response.json().get("access_token")
-		if not self.access_token:
-			raise DirectoryError("The identity provider returned no access token")
+		scope = GRAPH_SCOPE if self.idp_type == ENTRA_ID else None
+		try:
+			self.access_token, _lifetime = request_client_credentials_token(
+				self.token_endpoint, self.client_id, self.client_secret, scope
+			)
+		except TokenRequestError as e:
+			raise DirectoryError(str(e)) from None
 		return self.access_token

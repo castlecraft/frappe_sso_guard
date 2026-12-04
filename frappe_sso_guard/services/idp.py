@@ -18,6 +18,7 @@ CLOCK_SKEW_SECONDS = 60
 HTTP_TIMEOUT_SECONDS = 10
 JWKS_CACHE: dict[str, PyJWKClient] = {}
 DEFAULT_SESSION_MAX_HOURS_LIMIT = 12
+ENTRA_ID = "Entra ID"
 
 
 class SSONotConfiguredError(Exception):
@@ -30,6 +31,11 @@ def get_provider_key() -> str | None:
 	return frappe.db.get_single_value("SSO Identity Settings", "social_login_key") or conf.get(
 		"sso_provider_key"
 	)
+
+
+def get_idp_type() -> str:
+	"""Keycloak, Entra ID or Generic OIDC: the claims each one puts in its tokens differ."""
+	return frappe.db.get_single_value("SSO Identity Settings", "idp_type") or "Keycloak"
 
 
 def get_session_max_hours_limit() -> int:
@@ -146,6 +152,40 @@ def exchange_code(
 	)
 	resp.raise_for_status()
 	return resp.json()
+
+
+class TokenRequestError(Exception):
+	"""The identity provider issued no access token. The message names the failure, never the credential."""
+
+
+def request_client_credentials_token(
+	token_endpoint: str, client_id: str, client_secret: str, scope: str | None = None
+) -> tuple[str, int]:
+	"""An access token by the client credentials grant, and the seconds it lives, 0 when not given."""
+	data = {"grant_type": "client_credentials", "client_id": client_id, "client_secret": client_secret}
+	if scope:
+		data["scope"] = scope
+	try:
+		response = requests.post(token_endpoint, data=data, timeout=HTTP_TIMEOUT_SECONDS)
+	except requests.RequestException as e:
+		# Without the cause: its text can carry the request, and a logged traceback would print it.
+		raise TokenRequestError(f"The identity provider could not be reached: {type(e).__name__}") from None
+
+	if response.status_code != 200:
+		raise TokenRequestError(f"The identity provider refused the credential: {response.status_code}")
+	try:
+		body = response.json()
+	except ValueError:
+		raise TokenRequestError("The identity provider's answer is not JSON") from None
+
+	token = body.get("access_token") if isinstance(body, dict) else None
+	if not isinstance(token, str) or not token:
+		raise TokenRequestError("The identity provider returned no access token")
+	try:
+		lifetime = int(body.get("expires_in") or 0)
+	except TypeError, ValueError:
+		lifetime = 0
+	return token, lifetime
 
 
 def verify_id_token(
