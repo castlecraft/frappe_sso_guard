@@ -116,3 +116,36 @@ def enforce_session_guard(login_manager):
 		_("Single Sign-On is strictly enforced on this site. Please sign in through the identity provider."),
 		exc=frappe.PermissionError,
 	)
+
+
+@frappe.whitelist(methods=["POST"])
+def impersonate(user: str, reason: str):
+	"""Replaces Frappe's impersonate: a session as someone else is one the identity provider did not open.
+
+	It refuses before Frappe's method runs, which logs the impersonation as done and alerts the user
+	before the on_login guard refuses it. Administrator included, whatever force_sso says.
+	"""
+	if not is_sso_configured():
+		from frappe.core.doctype.user.user import impersonate as frappe_impersonate
+
+		return frappe_impersonate(user, reason)
+
+	impersonator = frappe.session.user
+	log_audit_event(
+		event_type="Impersonation Refused",
+		status="Refused",
+		user=impersonator,
+		details={"impersonated_user": user, "reason": reason},
+	)
+	notify_administrators(
+		_("Single sign-on: impersonation refused for {0}").format(impersonator),
+		_("{0} tried to impersonate {1}.").format(impersonator, user),
+	)
+	if not frappe.in_test:
+		# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- reviewed: the refusal below rolls the request back, which would lose the record of it.
+		frappe.db.commit()
+
+	frappe.throw(
+		_("Impersonation is not allowed on this site: every session is opened by the identity provider."),
+		exc=frappe.PermissionError,
+	)

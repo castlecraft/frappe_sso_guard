@@ -92,6 +92,7 @@ Changing `force_sso` runs no code: after setting it to 1 on a running site, run 
 | Password reset, setting a password | The password guard, for everyone but the break-glass account |
 | Welcome email | Switched off on every User |
 | User Invitation | Creation refused, pending ones expired; the session guard refuses one already sent |
+| Impersonation | Refused for everyone, Administrator included, before Frappe logs it or alerts the user. This applies as soon as `sso_issuer` is set, with `force_sso` at 0 too. Each attempt goes to the identity log as `Impersonation Refused` |
 
 Leave **Disable Username/Password Login** in System Settings **off**. Frappe applies it to every account before checking the password, so it would also lock out the break-glass account. The password form at `/login?break-glass=1` is therefore only a page: the session guard still refuses everyone but the break-glass account, whatever address they came from.
 

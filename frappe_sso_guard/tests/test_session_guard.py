@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import frappe
 
-from frappe_sso_guard.guard.session_guard import enforce_session_guard
+from frappe_sso_guard.guard.session_guard import enforce_session_guard, impersonate
 
 
 class TestSessionGuard(unittest.TestCase):
@@ -102,3 +102,36 @@ class TestSessionGuard(unittest.TestCase):
 		finally:
 			if hasattr(frappe.local, "http_request"):
 				delattr(frappe.local, "http_request")
+
+
+class TestImpersonation(unittest.TestCase):
+	def test_impersonate_routes_to_the_guard(self):
+		self.assertEqual(
+			frappe.override_whitelisted_method("frappe.core.doctype.user.user.impersonate"),
+			"frappe_sso_guard.guard.session_guard.impersonate",
+		)
+
+	def test_administrator_is_refused_with_an_identity_provider(self):
+		"""Refused before Frappe's method logs the impersonation as done and alerts the user."""
+		frappe.set_user("Administrator")
+		with (
+			patch.dict(frappe.conf, {"sso_issuer": "https://idp.example.org/realms/test", "force_sso": 0}),
+			patch("frappe_sso_guard.guard.session_guard.log_audit_event") as log,
+			patch("frappe_sso_guard.guard.session_guard.notify_administrators"),
+			patch("frappe.core.doctype.user.user.impersonate") as frappe_impersonate,
+			self.assertRaises(frappe.PermissionError),
+		):
+			impersonate("someone@example.com", "support")
+
+		frappe_impersonate.assert_not_called()
+		self.assertEqual(log.call_args.kwargs["event_type"], "Impersonation Refused")
+		self.assertEqual(log.call_args.kwargs["user"], "Administrator")
+
+	def test_frappe_decides_without_an_identity_provider(self):
+		with (
+			patch.dict(frappe.conf, {"sso_issuer": None}),
+			patch("frappe.core.doctype.user.user.impersonate") as frappe_impersonate,
+		):
+			impersonate("someone@example.com", "support")
+
+		frappe_impersonate.assert_called_once_with("someone@example.com", "support")
