@@ -127,6 +127,37 @@ class TestImpersonation(unittest.TestCase):
 		self.assertEqual(log.call_args.kwargs["event_type"], "Impersonation Refused")
 		self.assertEqual(log.call_args.kwargs["user"], "Administrator")
 
+	def test_site_config_allows_it(self):
+		"""sso_allow_impersonation hands over to Frappe and lets its session past the on_login guard."""
+		frappe.set_user("Administrator")
+		frappe.local.http_request = MagicMock()
+
+		def frappe_impersonate(user, reason):
+			# What Frappe's method does through post_login
+			enforce_session_guard(MagicMock(user=user))
+
+		try:
+			with (
+				patch.dict(
+					frappe.conf,
+					{
+						"sso_issuer": "https://idp.example.org/realms/test",
+						"force_sso": 1,
+						"sso_allow_impersonation": 1,
+					},
+				),
+				patch("frappe_sso_guard.guard.session_guard.log_audit_event") as log,
+				patch("frappe_sso_guard.guard.session_guard.notify_administrators"),
+				patch("frappe.core.doctype.user.user.impersonate", side_effect=frappe_impersonate),
+			):
+				impersonate("someone@example.com", "support")
+		finally:
+			delattr(frappe.local, "http_request")
+
+		self.assertEqual(log.call_args.kwargs["event_type"], "Impersonation Allowed")
+		self.assertEqual(log.call_args.kwargs["user"], "Administrator")
+		self.assertFalse(frappe.flags.sso_impersonation_authorized)
+
 	def test_frappe_decides_without_an_identity_provider(self):
 		with (
 			patch.dict(frappe.conf, {"sso_issuer": None}),
