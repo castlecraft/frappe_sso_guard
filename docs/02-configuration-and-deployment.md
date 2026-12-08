@@ -22,6 +22,7 @@ Add the following keys to your site's `site_config.json`:
   - Entra ID: `https://login.microsoftonline.com/<tenant-id>/v2.0`
 - **`sso_provider_key`**: Name of the Frappe `Social Login Key` record, when **SSO Identity Settings** names none.
 - **`sso_break_glass_user`**: The one account that can use a password. See [Break-Glass Account](#5-break-glass-account).
+- **`sso_password_users`**: For development and test sites only: the accounts that may use a password with `force_sso` at `0`, an administrative role included. See [Demo accounts on development and test sites](#demo-accounts-on-development-and-test-sites).
 - **`sso_session_max_hours_limit`**: The longest session the site allows, 12 hours when absent. See [Session Lifetime](#3-session-lifetime).
 - **`sso_mfa_values`**, **`sso_mfa_claim`**: The multi-factor authentication a token must show. See [Multi-Factor Authentication](#7-multi-factor-authentication).
 - **`sso_directory_client_id`**, **`sso_directory_client_secret`**: The read-only credential for [Reconciliation](#8-reconciliation) and the [API key](#9-api-keys) check.
@@ -112,6 +113,20 @@ bench --site <site-name> set-config sso_break_glass_user <user>
 - Every sign-in by this account is written to the SSO Identity Assignment Log and emailed to **Admin Notification Emails**, so fill that field in.
 - Consider two-factor authentication and **Restrict IP** on the account as well.
 - Reconciliation never disables it.
+
+### Demo accounts on development and test sites
+
+With `force_sso` at `0`, the guard still refuses a password to an account with an administrative role, so a test site's demo Data Managers cannot sign in. `sso_password_users` names the accounts that may, as a list of patterns in which `*` stands for any text:
+
+```bash
+bench --site <site-name> set-config sso_password_users '["*@example.org"]' --parse
+```
+
+- It applies only with `force_sso` at `0`. With `force_sso` at `1`, or the key absent, nothing changes: only the break-glass account uses a password.
+- An account bound to the identity provider is still refused, whatever the pattern.
+- A pattern matches without regard to case. Set without `--parse`, the value is read as one pattern.
+- Each sign-in it allows is written to the SSO Identity Assignment Log as `Password Sign-In Allowed`, with the status Warning. It is not emailed: demo accounts sign in all day.
+- Never set it on a site with real people. A System Manager can create an account that matches the pattern and give it any role. Keep the pattern narrow, such as `data.manager.*@example.org`.
 
 ---
 
