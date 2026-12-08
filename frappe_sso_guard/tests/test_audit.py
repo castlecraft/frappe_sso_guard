@@ -1,8 +1,6 @@
 # Copyright (c) 2026, International Committee of the Red Cross and contributors
 # For license information, please see license.txt
 
-import contextlib
-import io
 import json
 import logging
 from datetime import datetime
@@ -10,6 +8,7 @@ from unittest.mock import patch
 
 import frappe
 from frappe.tests import UnitTestCase
+from frappe.utils import logger as frappe_logger
 
 from frappe_sso_guard.services import audit
 
@@ -27,7 +26,7 @@ class TestLogAuditEvent(UnitTestCase):
 		self.addCleanup(time_patch.stop)
 
 	def _log(self, *args, **kwargs) -> list[logging.LogRecord]:
-		with self.assertLogs(audit.LOGGER_NAME, logging.INFO) as logs:
+		with self.assertLogs(audit.get_audit_logger(), logging.INFO) as logs:
 			audit.log_audit_event(*args, **kwargs)
 		return logs.records
 
@@ -45,12 +44,27 @@ class TestLogAuditEvent(UnitTestCase):
 		self.assertEqual(row["user"], "sso.user@example.com")
 		self.get_doc.return_value.insert.assert_called_once_with(ignore_permissions=True)
 
-	def test_each_event_is_one_json_line_on_stdout(self):
-		# What the SOC collects: the logger's own handler, at INFO whatever Frappe's log level.
-		with contextlib.redirect_stdout(io.StringIO()) as stdout:
+	def test_info_events_pass_whatever_frappes_level(self):
+		# Frappe gives its loggers ERROR in production, and set_log_level gives them its own level again.
+		audit.get_audit_logger().setLevel(logging.ERROR)
+
+		self.assertTrue(audit.get_audit_logger().isEnabledFor(logging.INFO))
+
+	def test_the_json_log_format_gets_the_fields_as_extra(self):
+		with patch.object(frappe_logger, "json_logging", True, create=True):
+			(record,) = self._log("Sign In", "Success", user="sso.user@example.com", details={"acr": "mfa"})
+
+		self.assertEqual(record.getMessage(), "Sign In")
+		self.assertEqual(record.event, "sso_audit")
+		self.assertEqual(record.user, "sso.user@example.com")
+		self.assertEqual(record.details, {"acr": "mfa"})
+
+	def test_logger_failure_does_not_fail_the_sign_in(self):
+		with patch.object(frappe, "logger", side_effect=PermissionError("log file")):
 			audit.log_audit_event("Sign In", "Success")
 
-		self.assertEqual(json.loads(stdout.getvalue())["event_type"], "Sign In")
+		self.log_error.assert_called_once()
+		self.get_doc.assert_called_once()
 
 	def test_failed_events_are_logged_as_warnings(self):
 		for status, level in (("Success", "INFO"), ("Refused", "WARNING"), ("Error", "WARNING")):

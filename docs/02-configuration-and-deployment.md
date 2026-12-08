@@ -233,16 +233,27 @@ Known limits:
 
 **SSO Identity Assignment Log** is append-only: no role can create, change or delete an entry, the controller refuses Administrator too, and nothing clears old entries. The requirement is 7 years. Each entry is also written as a structured line to the pod's logs for the SOC, whose copy is the evidence: a database administrator can still change this table.
 
-The logger `frappe_sso_guard.audit` writes each event to stdout as one JSON object on a line of its own, at INFO, or at WARNING when the status is `Refused` or `Error`. Frappe's log level does not apply to it, so a production site writes its INFO lines too. Each line holds:
+Each event also goes to Frappe's logger `frappe_sso_guard`, at INFO, or at WARNING when the status is `Refused` or `Error`. The app holds this logger at INFO: Frappe's own level, ERROR in production, would drop `Login Success` and the other INFO events.
+
+[Frappe's structured logs](https://docs.frappe.io/framework/user/en/logging#structured-logs) choose where the lines go and their format. Set these environment variables on the web server and on the workers:
+
+| Variable | Effect on the audit lines |
+|---|---|
+| `FRAPPE_STREAM_LOGGING=1` | To stderr, where the pod's log collector reads them. Without it, to `logs/frappe_sso_guard.log` and `sites/<site>/logs/frappe_sso_guard.log`, which keep 20 files of 100 KB |
+| `FRAPPE_LOG_FORMAT=json` | Frappe 16.64 and later: one JSON object per line, with `timestamp` in UTC, `level`, `logger`, `site`, `message` (the event type), and the keys below at the top level |
+
+Without `FRAPPE_LOG_FORMAT=json`, or before Frappe 16.64, a line is Frappe's text line, `<time> <LEVEL> frappe_sso_guard`, then the event as one JSON object with its own `timestamp` in UTC and `site`. For the SOC, set both variables.
+
+The keys of an event:
 
 | Key | Value |
 |---|---|
-| `timestamp` | The time in UTC, in ISO 8601 |
 | `event` | Always `sso_audit` |
-| `site` | The site that wrote the line |
 | `event_type`, `status` | As in the table |
 | `user`, `idp_identifier`, `ip_address` | As in the table, when known. `idp_identifier` is `sub` from Keycloak and `oid:tid` from Entra ID |
 | `details` | What the event adds. `Login Success` gives `acr` and `amr`, how the person signed in |
+
+If the logger fails, for example on a log file it cannot open, the sign-in goes on and the Error Log shows the failure.
 
 Three events go to the logger only, never to the table:
 

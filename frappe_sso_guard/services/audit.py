@@ -3,49 +3,23 @@
 
 import json
 import logging
-import sys
 from datetime import UTC, datetime
 from typing import Any
 
 import frappe
+from frappe.utils import logger as frappe_logger
 from frappe.utils import now_datetime
 from frappe.utils.data import escape_html
 
-LOGGER_NAME = "frappe_sso_guard.audit"
+LOGGER_NAME = "frappe_sso_guard"
 
 
-class _StdoutHandler(logging.StreamHandler):
-	"""Writes to sys.stdout as it is when the line is written, so a stdout replaced after import still gets it."""
-
-	def __init__(self):
-		super().__init__(sys.stdout)
-
-	@property
-	def stream(self):
-		return sys.stdout
-
-	@stream.setter
-	def stream(self, value):
-		pass
-
-
-def _create_audit_logger() -> logging.Logger:
-	"""The logger the SOC reads from the pod's stdout, one JSON object per line.
-
-	Not frappe.logger: it keeps Frappe's level, which drops a line below WARNING on a development server and below
-	ERROR in production, and every event must reach the SOC.
-	"""
-	logger = logging.getLogger(LOGGER_NAME)
-	if not logger.handlers:
-		handler = _StdoutHandler()
-		handler.setFormatter(logging.Formatter("%(message)s"))
-		logger.addHandler(handler)
+def get_audit_logger() -> logging.Logger:
+	"""frappe.logger, held at INFO: Frappe's own level, ERROR in production, would drop Login Success and every
+	other event the SOC must get. FRAPPE_STREAM_LOGGING and FRAPPE_LOG_FORMAT choose where and how it writes."""
+	logger = frappe.logger(LOGGER_NAME)
 	logger.setLevel(logging.INFO)
-	logger.propagate = False
 	return logger
-
-
-audit_logger = _create_audit_logger()
 
 
 def log_audit_event(
@@ -59,7 +33,7 @@ def log_audit_event(
 ) -> None:
 	"""Logs an identity / SSO security event dual-written to:
 
-	1. stdout, as one JSON line of the audit logger, for the SOC;
+	1. the frappe_sso_guard logger, for the SOC;
 	2. SSO Identity Assignment Log DocType (in-Frappe audit trail), unless persist is False.
 
 	Requests nobody has authenticated pass persist=False, so a forged callback cannot grow the table, and so do
@@ -71,11 +45,8 @@ def log_audit_event(
 	details_dict = details or {}
 	details_json = json.dumps(details_dict, default=str)
 
-	# One bench serves several sites, so each line names its own. The time is UTC, whatever the site's time zone.
-	structured_log = {
-		"timestamp": datetime.now(UTC).isoformat(),
+	fields = {
 		"event": "sso_audit",
-		"site": getattr(frappe.local, "site", None),
 		"event_type": event_type,
 		"status": status,
 		"user": user,
@@ -84,7 +55,25 @@ def log_audit_event(
 		"details": details_dict,
 	}
 	level = logging.WARNING if status in ("Refused", "Error") else logging.INFO
-	audit_logger.log(level, json.dumps(structured_log, default=str))
+	try:
+		if getattr(frappe_logger, "json_logging", False):
+			# FRAPPE_LOG_FORMAT=json, Frappe 16.64 and later: the line gets the time in UTC and the site, and the
+			# fields at its top level.
+			get_audit_logger().log(level, event_type, extra=fields)
+		else:
+			# One bench serves several sites, so the line names its own, and its time is UTC whatever the site's.
+			line = {
+				"timestamp": datetime.now(UTC).isoformat(),
+				"site": getattr(frappe.local, "site", None),
+				**fields,
+			}
+			get_audit_logger().log(level, json.dumps(line, default=str))
+	except Exception:
+		# Such as a log file that cannot be opened: the sign-in goes on, and the Error Log shows it.
+		try:
+			frappe.log_error(title="SSO audit logger failure")
+		except Exception:
+			pass
 
 	if not persist:
 		return

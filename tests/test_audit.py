@@ -18,17 +18,21 @@ def fixed_time(mocker):
 	mocker.patch.object(audit, "now_datetime", return_value=datetime(2026, 1, 15, 9, 30))
 
 
-def logged_events(capsys):
-	return [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+def logged(mock_frappe):
+	"""The level and the fields of the last call to the logger."""
+	level, message = mock_frappe.logger.return_value.log.call_args.args
+	return level, json.loads(message)
 
 
-def test_event_is_logged_and_persisted(mock_frappe, capsys):
+def test_event_is_logged_and_persisted(mock_frappe):
 	mock_frappe.local.site = "site.example.org"
 
 	audit.log_audit_event("Sign In", "Success", user="sso.user@example.com", ip_address="192.0.2.1")
 
-	# A line at INFO, which frappe.logger would drop: its level is WARNING on a development server, ERROR in production.
-	(event,) = logged_events(capsys)
+	mock_frappe.logger.assert_called_with("frappe_sso_guard")
+	# Frappe's level would drop INFO: it is WARNING on a development server, ERROR in production.
+	mock_frappe.logger.return_value.setLevel.assert_called_with(logging.INFO)
+	_, event = logged(mock_frappe)
 	assert event["event_type"] == "Sign In"
 	assert event["ip_address"] == "192.0.2.1"
 	assert event["site"] == "site.example.org"
@@ -39,10 +43,10 @@ def test_event_is_logged_and_persisted(mock_frappe, capsys):
 	mock_frappe.get_doc.return_value.insert.assert_called_once_with(ignore_permissions=True)
 
 
-def test_the_time_logged_is_utc(capsys):
+def test_the_time_logged_is_utc(mock_frappe):
 	audit.log_audit_event("Sign In", "Success")
 
-	(event,) = logged_events(capsys)
+	_, event = logged(mock_frappe)
 	assert datetime.fromisoformat(event["timestamp"]).utcoffset().total_seconds() == 0
 
 
@@ -55,20 +59,37 @@ def test_the_time_logged_is_utc(capsys):
 		("Error", logging.WARNING),
 	],
 )
-def test_failed_events_are_logged_as_warnings(mocker, status, level):
-	log = mocker.spy(audit.audit_logger, "log")
-
+def test_failed_events_are_logged_as_warnings(mock_frappe, status, level):
 	audit.log_audit_event("Sign In", status)
 
-	assert log.call_args.args[0] == level
+	assert logged(mock_frappe)[0] == level
+
+
+def test_the_json_log_format_gets_the_fields_as_extra(mock_frappe, mocker):
+	mocker.patch.object(audit.frappe_logger, "json_logging", True, create=True)
+
+	audit.log_audit_event("Sign In", "Success", user="sso.user@example.com")
+
+	call = mock_frappe.logger.return_value.log.call_args
+	assert call.args == (logging.INFO, "Sign In")
+	assert call.kwargs["extra"]["user"] == "sso.user@example.com"
 
 
 @pytest.mark.security
-def test_unauthenticated_events_are_not_persisted(mock_frappe, capsys):
+def test_unauthenticated_events_are_not_persisted(mock_frappe):
 	audit.log_audit_event("Sign In", "Refused", persist=False)
 
-	assert len(logged_events(capsys)) == 1
+	mock_frappe.logger.return_value.log.assert_called_once()
 	mock_frappe.get_doc.assert_not_called()
+
+
+def test_logger_failure_does_not_fail_the_sign_in(mock_frappe):
+	mock_frappe.logger.side_effect = PermissionError("log file")
+
+	audit.log_audit_event("Sign In", "Success")
+
+	mock_frappe.log_error.assert_called_once()
+	mock_frappe.get_doc.assert_called_once()
 
 
 def test_request_ip_is_used_when_none_is_passed(mock_frappe):

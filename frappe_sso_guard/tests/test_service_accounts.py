@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from frappe.core.doctype.user.user import generate_keys
 from frappe.tests import IntegrationTestCase
 
-from frappe_sso_guard.services.audit import LOGGER_NAME
+from frappe_sso_guard.services.audit import get_audit_logger
 from frappe_sso_guard.tests.utils import SERVICE_ISSUER, ServiceAccountSite
 
 
@@ -47,7 +47,7 @@ class TestServiceAccounts(ServiceAccountSite, IntegrationTestCase):
 			self.assertEqual(self.get(self._token()).status_code, 401)
 
 	def test_accepted_and_refused_tokens_are_logged_for_the_soc(self):
-		with self.assertLogs(LOGGER_NAME, "INFO") as logs:
+		with self.assertLogs(get_audit_logger(), "INFO") as logs:
 			self.assertEqual(self.get(self._token()).status_code, 200)
 			self.assertEqual(self.get(self._token(aud="another-api")).status_code, 401)
 		events = [json.loads(record.getMessage()) for record in logs.records]
