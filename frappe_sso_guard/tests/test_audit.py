@@ -4,6 +4,7 @@
 import contextlib
 import io
 import json
+import logging
 from datetime import datetime
 from unittest.mock import patch
 
@@ -15,7 +16,7 @@ from frappe_sso_guard.services import audit
 
 class TestLogAuditEvent(UnitTestCase):
 	def setUp(self):
-		for name in ("logger", "get_doc", "log_error"):
+		for name in ("get_doc", "log_error"):
 			method_patch = patch.object(frappe, name)
 			setattr(self, name, method_patch.start())
 			self.addCleanup(method_patch.stop)
@@ -25,51 +26,49 @@ class TestLogAuditEvent(UnitTestCase):
 		time_patch.start()
 		self.addCleanup(time_patch.stop)
 
-	def _logged_event(self, logger_method):
-		return json.loads(logger_method.call_args.args[0])
+	def _log(self, *args, **kwargs) -> list[logging.LogRecord]:
+		with self.assertLogs(audit.LOGGER_NAME, logging.INFO) as logs:
+			audit.log_audit_event(*args, **kwargs)
+		return logs.records
 
 	def test_event_is_logged_and_persisted(self):
-		audit.log_audit_event("Sign In", "Success", user="sso.user@example.com", ip_address="192.0.2.1")
+		(record,) = self._log("Sign In", "Success", user="sso.user@example.com", ip_address="192.0.2.1")
 
-		event = self._logged_event(self.logger.return_value.info)
+		event = json.loads(record.getMessage())
 		self.assertEqual(event["event_type"], "Sign In")
 		self.assertEqual(event["ip_address"], "192.0.2.1")
+		self.assertEqual(event["site"], frappe.local.site)
+		self.assertEqual(datetime.fromisoformat(event["timestamp"]).utcoffset().total_seconds(), 0)
 
-		record = self.get_doc.call_args.args[0]
-		self.assertEqual(record["doctype"], "SSO Identity Assignment Log")
-		self.assertEqual(record["user"], "sso.user@example.com")
+		row = self.get_doc.call_args.args[0]
+		self.assertEqual(row["doctype"], "SSO Identity Assignment Log")
+		self.assertEqual(row["user"], "sso.user@example.com")
 		self.get_doc.return_value.insert.assert_called_once_with(ignore_permissions=True)
 
+	def test_each_event_is_one_json_line_on_stdout(self):
+		# What the SOC collects: the logger's own handler, at INFO whatever Frappe's log level.
+		with contextlib.redirect_stdout(io.StringIO()) as stdout:
+			audit.log_audit_event("Sign In", "Success")
+
+		self.assertEqual(json.loads(stdout.getvalue())["event_type"], "Sign In")
+
 	def test_failed_events_are_logged_as_warnings(self):
-		logger = self.logger.return_value
-		for status in ("Refused", "Error"):
+		for status, level in (("Success", "INFO"), ("Refused", "WARNING"), ("Error", "WARNING")):
 			with self.subTest(status=status):
-				audit.log_audit_event("Sign In", status)
-				self.assertEqual(self._logged_event(logger.warning)["status"], status)
-		logger.info.assert_not_called()
+				(record,) = self._log("Sign In", status)
+				self.assertEqual(record.levelname, level)
 
 	def test_unauthenticated_events_are_not_persisted(self):
-		audit.log_audit_event("Sign In", "Refused", persist=False)
-
-		self.logger.return_value.warning.assert_called_once()
+		self.assertEqual(len(self._log("Sign In", "Refused", persist=False)), 1)
 		self.get_doc.assert_not_called()
 
 	def test_request_ip_is_used_when_none_is_passed(self):
 		self.addCleanup(setattr, frappe.local, "request_ip", frappe.local.request_ip)
 		frappe.local.request_ip = "192.0.2.2"
 
-		audit.log_audit_event("Sign In", "Success")
+		self._log("Sign In", "Success")
 
 		self.assertEqual(self.get_doc.call_args.args[0]["ip_address"], "192.0.2.2")
-
-	def test_logger_failure_falls_back_to_stdout(self):
-		self.logger.side_effect = RuntimeError("logger unavailable")
-
-		with contextlib.redirect_stdout(io.StringIO()) as stdout:
-			audit.log_audit_event("Sign In", "Success")
-
-		self.assertIn('"event_type": "Sign In"', stdout.getvalue())
-		self.get_doc.assert_called_once()
 
 	def test_database_failure_does_not_fail_the_sign_in(self):
 		self.get_doc.return_value.insert.side_effect = RuntimeError("database unavailable")
