@@ -72,6 +72,36 @@ Two settings limit a session opened through single sign-on, and whichever limit 
 
 See [Absolute Session End](01-architecture-and-design.md#4-absolute-session-end) for how the end is enforced and its known limits.
 
+### Idle timeout with Entra ID
+
+The idle timeout is **Session Expiry** in System Settings. Entra ID has no idle timeout for an application, so the site sets it, and each site sets its own.
+
+To end a session after 30 minutes without activity:
+
+1. Open **System Settings** on the site, as a System Manager.
+2. Set **Session Expiry** to `00:30`.
+3. Save. Sessions open from then on get the new timeout. A session already open keeps the timeout it was given.
+
+Or from the bench:
+
+```bash
+bench --site <site> execute frappe.db.set_single_value --args "['System Settings', 'session_expiry', '00:30']"
+```
+
+Do this on each site. Leave **Session Max Lifetime (Hours)** at 12, or lower, for the absolute end.
+
+**What happens at the timeout.** Frappe ends its session, and the next page sends the person to Entra ID. Entra ID signs them in again **without a question** if its own session in the browser is still valid, or if the device holds a Microsoft sign-in, such as a work-managed Windows device. The person then sees the page again at once. The Frappe session ended, and the audit log shows a new **Login Success**, but the person proved nothing again.
+
+**To make the person sign in again**, set how often Entra ID asks in a Conditional Access policy for the application: its session control **Sign-in frequency**. The Entra ID administrators own this policy. Its options and the licence it needs are Microsoft's, so check them against Microsoft's documentation for the tenant.
+
+| You need | Set |
+|---|---|
+| The Frappe session ends after 30 minutes without activity | **Session Expiry** `00:30` on each site |
+| The Frappe session ends 12 hours after sign-in, however active | **Session Max Lifetime (Hours)** `12` |
+| The person proves who they are again after a time | Conditional Access **Sign-in frequency** on the application, in Entra ID |
+
+Keycloak has an idle timeout of its own, **SSO Session Idle** in the realm's session settings. Set it equal to **Session Expiry**: the longer of the two is the one after which a person has to sign in again.
+
 ---
 
 ## 4. Closing the Other Sign-In Paths
