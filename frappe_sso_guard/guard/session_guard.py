@@ -51,6 +51,14 @@ def is_web_request() -> bool:
 	return bool(getattr(frappe.local, "http_request", None) or getattr(frappe.local, "request_ip", None))
 
 
+def log_logout(login_manager):
+	"""on_logout hook: Frappe runs it when someone logs out, never when a session expires or is cleared."""
+	user = frappe.session.user
+	if user == "Guest" or not is_sso_configured():
+		return
+	log_audit_event(event_type="Logout", status="Success", user=user)
+
+
 def enforce_session_guard(login_manager):
 	"""Minimal session guard:
 

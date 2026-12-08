@@ -203,6 +203,25 @@ Known limits:
 
 **SSO Identity Assignment Log** is append-only: no role can create, change or delete an entry, the controller refuses Administrator too, and nothing clears old entries. The requirement is 7 years. Each entry is also written as a structured line to the pod's logs for the SOC, whose copy is the evidence: a database administrator can still change this table.
 
+The logger `frappe_sso_guard.audit` writes each event to stdout as one JSON object on a line of its own, at INFO, or at WARNING when the status is `Refused` or `Error`. Frappe's log level does not apply to it, so a production site writes its INFO lines too. Each line holds:
+
+| Key | Value |
+|---|---|
+| `timestamp` | The time in UTC, in ISO 8601 |
+| `event` | Always `sso_audit` |
+| `site` | The site that wrote the line |
+| `event_type`, `status` | As in the table |
+| `user`, `idp_identifier`, `ip_address` | As in the table, when known. `idp_identifier` is `sub` from Keycloak and `oid:tid` from Entra ID |
+| `details` | What the event adds. `Login Success` gives `acr` and `amr`, how the person signed in |
+
+Three events go to the logger only, never to the table:
+
+- **Service Token Accepted**: each API call made with a service token. It gives the client and the path.
+- **Service Token Refused**: a token that names the site's issuer but fails a check. It gives the reason, such as `InvalidAudienceError` for a token issued to another site, and never the token.
+- **Session Refused**, when nobody has authenticated, such as a forged callback.
+
+A person's own logout is `Logout`. An expired session, or one that an administrator clears, writes no event.
+
 ---
 
 ## 12. Team Membership
