@@ -16,13 +16,14 @@ Add the following keys to your site's `site_config.json`:
 - **`force_sso`** (`1` or `0`):
   - Neither applies to a site without `sso_issuer`: with no identity provider to sign in through, the guard holds no one to it, and every user signs in as without the app.
   - `1`, the default when the key is absent: only the identity provider opens a web session, apart from the break-glass account. See [Closing the Other Sign-In Paths](#4-closing-the-other-sign-in-paths).
-  - `0`: For a site whose users include people the identity provider does not know. Others may use a password or email link, but a User bound to the identity provider, or holding System Manager, UCM Administrator or UCM Data Manager, is still refused any session the identity provider did not open. That includes Administrator, on a development or demo site too: use `bench browse`, or name the account in `sso_break_glass_user`.
+  - `0`: For a site whose users include people the identity provider does not know. Others may use a password or email link, but a User bound to the identity provider, or holding System Manager, UCM Administrator or UCM Data Manager, is still refused any session the identity provider did not open. That includes Administrator, on a development or demo site too: use `bench browse`, or name the account in `sso_break_glass_user`. For the demo accounts of a development or test site, see `sso_password_users`.
 - **`sso_issuer`** (required): Pinned issuer URL, exactly as the `iss` claim and the discovery document give it. Sign-in is refused without it. The authorization, token and key endpoints all come from this issuer's discovery document, whatever the Social Login Key says.
   - Keycloak: `https://<host>/realms/<realm>`
   - Entra ID: `https://login.microsoftonline.com/<tenant-id>/v2.0`
 - **`sso_provider_key`**: Name of the Frappe `Social Login Key` record, when **SSO Identity Settings** names none.
 - **`sso_break_glass_user`**: The one account that can use a password. See [Break-Glass Account](#5-break-glass-account).
 - **`sso_password_users`**: For development and test sites only: the accounts that may use a password with `force_sso` at `0`, an administrative role included. See [Demo accounts on development and test sites](#demo-accounts-on-development-and-test-sites).
+- **`sso_allow_impersonation`** (`1` or `0`, `0` when absent): `1` gives back Frappe's **Impersonate**, to Administrator and anyone with the "impersonate" permission on User. Each impersonation goes to the identity log as `Impersonation Allowed` and the administrators are notified. See [Closing the Other Sign-In Paths](#4-closing-the-other-sign-in-paths).
 - **`sso_session_max_hours_limit`**: The longest session the site allows, 12 hours when absent. See [Session Lifetime](#3-session-lifetime).
 - **`sso_mfa_values`**, **`sso_mfa_claim`**: The multi-factor authentication a token must show. See [Multi-Factor Authentication](#7-multi-factor-authentication).
 - **`sso_directory_client_id`**, **`sso_directory_client_secret`**: The read-only credential for [Reconciliation](#8-reconciliation) and the [API key](#9-api-keys) check.
@@ -73,6 +74,36 @@ Two settings limit a session opened through single sign-on, and whichever limit 
 
 See [Absolute Session End](01-architecture-and-design.md#4-absolute-session-end) for how the end is enforced and its known limits.
 
+### Idle timeout with Entra ID
+
+The idle timeout is **Session Expiry** in System Settings. Entra ID has no idle timeout for an application, so the site sets it, and each site sets its own.
+
+To end a session after 30 minutes without activity:
+
+1. Open **System Settings** on the site, as a System Manager.
+2. Set **Session Expiry** to `00:30`.
+3. Save. Sessions open from then on get the new timeout. A session already open keeps the timeout it was given.
+
+Or from the bench:
+
+```bash
+bench --site <site> execute frappe.db.set_single_value --args "['System Settings', 'session_expiry', '00:30']"
+```
+
+Do this on each site. Leave **Session Max Lifetime (Hours)** at 12, or lower, for the absolute end.
+
+**What happens at the timeout.** Frappe ends its session, and the next page sends the person to Entra ID. Entra ID signs them in again **without a question** if its own session in the browser is still valid, or if the device holds a Microsoft sign-in, such as a work-managed Windows device. The person then sees the page again at once. The Frappe session ended, and the audit log shows a new **Login Success**, but the person proved nothing again.
+
+**To make the person sign in again**, set how often Entra ID asks in a Conditional Access policy for the application: its session control **Sign-in frequency**. The Entra ID administrators own this policy. Its options and the licence it needs are Microsoft's, so check them against Microsoft's documentation for the tenant.
+
+| You need | Set |
+|---|---|
+| The Frappe session ends after 30 minutes without activity | **Session Expiry** `00:30` on each site |
+| The Frappe session ends 12 hours after sign-in, however active | **Session Max Lifetime (Hours)** `12` |
+| The person proves who they are again after a time | Conditional Access **Sign-in frequency** on the application, in Entra ID |
+
+Keycloak has an idle timeout of its own, **SSO Session Idle** in the realm's session settings. Set it equal to **Session Expiry**: the longer of the two is the one after which a person has to sign in again.
+
 ---
 
 ## 4. Closing the Other Sign-In Paths
@@ -93,10 +124,11 @@ Changing `force_sso` runs no code: after setting it to 1 on a running site, run 
 | Password reset, setting a password | The password guard, for everyone but the break-glass account |
 | Welcome email | Switched off on every User |
 | User Invitation | Creation refused, pending ones expired; the session guard refuses one already sent |
+| Impersonation | Refused for everyone, Administrator included, before Frappe logs it or alerts the user. This applies as soon as `sso_issuer` is set, with `force_sso` at 0 too. Each attempt goes to the identity log as `Impersonation Refused`. `sso_allow_impersonation` at 1 allows it again |
 
 Leave **Disable Username/Password Login** in System Settings **off**. Frappe applies it to every account before checking the password, so it would also lock out the break-glass account. The password form at `/login?break-glass=1` is therefore only a page: the session guard still refuses everyone but the break-glass account, whatever address they came from.
 
-With `force_sso` at 0, `/login` shows the form again. A User bound to the identity provider or holding an administrative role is still refused any session the provider did not open.
+With `force_sso` at 0, `/login` shows the form again. A User bound to the identity provider or holding an administrative role is still refused any session the provider did not open. The only exceptions are the break-glass account, `bench browse` and, on a development or test site, the demo accounts named in `sso_password_users` (see [Demo accounts on development and test sites](#demo-accounts-on-development-and-test-sites)).
 
 ---
 
@@ -116,17 +148,34 @@ bench --site <site-name> set-config sso_break_glass_user <user>
 
 ### Demo accounts on development and test sites
 
-With `force_sso` at `0`, the guard still refuses a password to an account with an administrative role, so a test site's demo Data Managers cannot sign in. `sso_password_users` names the accounts that may, as a list of patterns in which `*` stands for any text:
+To let the demo accounts of a development or test site sign in with a password, do these steps on the server:
+
+1. Make sure the site has `force_sso` at `0`. The setting has no effect with `force_sso` at `1`.
+2. Name the demo accounts in `sso_password_users`, as a list of patterns. In a pattern, `*` stands for any text. Keep the pattern narrow:
+
+   ```bash
+   bench --site <site-name> set-config sso_password_users '["data.manager.*@example.org"]' --parse
+   ```
+
+3. Sign in with a demo account at `/login`. The change can take 60 seconds to apply on a running server.
+
+To stop it, set an empty list:
 
 ```bash
-bench --site <site-name> set-config sso_password_users '["*@example.org"]' --parse
+bench --site <site-name> set-config sso_password_users '[]' --parse
 ```
 
-- It applies only with `force_sso` at `0`. With `force_sso` at `1`, or the key absent, nothing changes: only the break-glass account uses a password.
-- An account bound to the identity provider is still refused, whatever the pattern.
-- A pattern matches without regard to case. Set without `--parse`, the value is read as one pattern.
-- Each sign-in it allows is written to the SSO Identity Assignment Log as `Password Sign-In Allowed`, with the status Warning. It is not emailed: demo accounts sign in all day.
-- Never set it on a site with real people. A System Manager can create an account that matches the pattern and give it any role. Keep the pattern narrow, such as `data.manager.*@example.org`.
+**Why it is necessary.** With `force_sso` at `0`, the guard still refuses a password to every account with an administrative role (System Manager, UCM Administrator or UCM Data Manager). Thus the demo Data Managers of a test site cannot sign in when the site has an identity provider.
+
+**Never set it on a site with real people.** A System Manager can create an account that matches the pattern and give it any role. The site config is used because only a person with shell access can change it.
+
+Details:
+
+- A pattern is compared with the user ID of the account. For all accounts except Administrator, the user ID is the email address. Upper and lower case are the same.
+- Use `--parse`. Without it, the value is read as one pattern, not as a list.
+- An account bound to the identity provider is always refused, whatever the pattern.
+- The break-glass account keeps its own rule: each sign-in is logged and emailed.
+- Each sign-in that the setting allows goes to the SSO Identity Assignment Log as `Password Sign-In Allowed`, with the status Warning. It is not emailed, because demo accounts sign in all day.
 
 ---
 
@@ -217,6 +266,36 @@ Known limits:
 ## 11. Audit Log
 
 **SSO Identity Assignment Log** is append-only: no role can create, change or delete an entry, the controller refuses Administrator too, and nothing clears old entries. The requirement is 7 years. Each entry is also written as a structured line to the pod's logs for the SOC, whose copy is the evidence: a database administrator can still change this table.
+
+Each event also goes to Frappe's logger `frappe_sso_guard`, at INFO, or at WARNING when the status is `Refused` or `Error`. The app holds this logger at INFO: Frappe's own level, ERROR in production, would drop `Login Success` and the other INFO events.
+
+[Frappe's structured logs](https://docs.frappe.io/framework/user/en/logging#structured-logs) choose where the lines go and their format. Set these environment variables on the web server and on the workers:
+
+| Variable | Effect on the audit lines |
+|---|---|
+| `FRAPPE_STREAM_LOGGING=1` | To stderr, where the pod's log collector reads them. Without it, to `logs/frappe_sso_guard.log` and `sites/<site>/logs/frappe_sso_guard.log`, which keep 20 files of 100 KB |
+| `FRAPPE_LOG_FORMAT=json` | Frappe 16.64 and later: one JSON object per line, with `timestamp` in UTC, `level`, `logger`, `site`, `message` (the event type), and the keys below at the top level |
+
+Without `FRAPPE_LOG_FORMAT=json`, or before Frappe 16.64, a line is Frappe's text line, `<time> <LEVEL> frappe_sso_guard`, then the event as one JSON object with its own `timestamp` in UTC and `site`. For the SOC, set both variables.
+
+The keys of an event:
+
+| Key | Value |
+|---|---|
+| `event` | Always `sso_audit` |
+| `event_type`, `status` | As in the table |
+| `user`, `idp_identifier`, `ip_address` | As in the table, when known. `idp_identifier` is `sub` from Keycloak and `oid:tid` from Entra ID |
+| `details` | What the event adds. `Login Success` gives `acr` and `amr`, how the person signed in |
+
+If the logger fails, for example on a log file it cannot open, the sign-in goes on and the Error Log shows the failure.
+
+Three events go to the logger only, never to the table:
+
+- **Service Token Accepted**: each API call made with a service token. It gives the client and the path.
+- **Service Token Refused**: a token that names the site's issuer but fails a check. It gives the reason, such as `InvalidAudienceError` for a token issued to another site, and never the token.
+- **Session Refused**, when nobody has authenticated, such as a forged callback.
+
+A person's own logout is `Logout`. An expired session, or one that an administrator clears, writes no event.
 
 ---
 

@@ -381,7 +381,9 @@ class TestCallback(IntegrationTestCase):
 			"kc-subject-1",
 		)
 		self.assertTrue(self._logged("User Created", user="sso.person@example.org"))
-		self.assertTrue(self._logged("Login Success", user="sso.person@example.org"))
+		self.assertTrue(
+			self._logged("Login Success", user="sso.person@example.org", idp_identifier="kc-subject-1")
+		)
 
 	def test_entra_identifies_by_oid_and_tid_not_sub(self):
 		self._use(_entra(), "Entra ID")
@@ -393,6 +395,20 @@ class TestCallback(IntegrationTestCase):
 			),
 			"object-1:tenant-1",
 		)
+		self.assertTrue(
+			self._logged("Login Success", user="sso.person@example.org", idp_identifier="object-1:tenant-1")
+		)
+
+	def test_login_success_says_how_the_person_proved_who_they_are(self):
+		self._sign_in_with_mfa_required(_keycloak(acr="2"), sso_mfa_values=["2"])
+		# The log keeps every earlier test's sign-ins: nothing deletes from it.
+		details = frappe.db.get_value(
+			"SSO Identity Assignment Log",
+			{"event_type": "Login Success", "user": SSO_USER},
+			"details",
+			order_by="creation desc",
+		)
+		self.assertEqual(json.loads(details)["acr"], "2")
 
 	def test_keys_come_from_discovery_on_both_providers(self):
 		for provider, idp_type in ((_keycloak(), "Keycloak"), (_entra(), "Entra ID")):

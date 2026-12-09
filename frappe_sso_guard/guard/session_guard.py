@@ -5,6 +5,7 @@ from fnmatch import fnmatchcase
 
 import frappe
 from frappe import _
+from frappe.utils import cint
 
 from frappe_sso_guard.services.audit import log_audit_event, notify_administrators
 from frappe_sso_guard.services.idp import get_provider_key
@@ -44,6 +45,11 @@ def may_use_password(user: str) -> bool:
 	return any(fnmatchcase(user.lower(), str(pattern).lower()) for pattern in patterns)
 
 
+def is_impersonation_allowed() -> bool:
+	# In the site config, as the break-glass account: allowing it takes shell access.
+	return cint((frappe.conf or {}).get("sso_allow_impersonation")) == 1
+
+
 def holds_admin_role(user: str) -> bool:
 	return bool(set(frappe.get_roles(user)) & set(ADMIN_ROLES))
 
@@ -62,6 +68,14 @@ def is_web_request() -> bool:
 	# A login runs inside HTTPRequest(), which sets request_ip first and http_request only once it
 	# returns, so http_request alone misses it. bench browse has a request object but neither of these.
 	return bool(getattr(frappe.local, "http_request", None) or getattr(frappe.local, "request_ip", None))
+
+
+def log_logout(login_manager):
+	"""on_logout hook: Frappe runs it when someone logs out, never when a session expires or is cleared."""
+	user = frappe.session.user
+	if user == "Guest" or not is_sso_configured():
+		return
+	log_audit_event(event_type="Logout", status="Success", user=user)
 
 
 def enforce_session_guard(login_manager):
@@ -101,6 +115,10 @@ def enforce_session_guard(login_manager):
 	if getattr(frappe.flags, "oidc_session_authorized", False):
 		return
 
+	# Allowed by sso_allow_impersonation and logged by impersonate below
+	if getattr(frappe.flags, "sso_impersonation_authorized", False):
+		return
+
 	if not is_sso_forced() and not is_bound_to_identity_provider(user):
 		if not holds_admin_role(user):
 			return
@@ -138,5 +156,61 @@ def enforce_session_guard(login_manager):
 
 	frappe.throw(
 		_("Single Sign-On is strictly enforced on this site. Please sign in through the identity provider."),
+		exc=frappe.PermissionError,
+	)
+
+
+@frappe.whitelist(methods=["POST"])
+def impersonate(user: str, reason: str):
+	"""Replaces Frappe's impersonate: a session as someone else is one the identity provider did not open.
+
+	It refuses before Frappe's method runs, which logs the impersonation as done and alerts the user
+	before the on_login guard refuses it. Administrator included, whatever force_sso says, unless the
+	site config sets sso_allow_impersonation.
+	"""
+	from frappe.core.doctype.user.user import impersonate as frappe_impersonate
+
+	if not is_sso_configured():
+		return frappe_impersonate(user, reason)
+
+	impersonator = frappe.session.user
+	if is_impersonation_allowed():
+		# Frappe checks the permission, logs it and alerts the user; the flag lets on_login through.
+		frappe.flags.sso_impersonation_authorized = True
+		try:
+			frappe_impersonate(user, reason)
+		finally:
+			frappe.flags.sso_impersonation_authorized = False
+
+		log_audit_event(
+			event_type="Impersonation Allowed",
+			status="Warning",
+			user=impersonator,
+			details={"impersonated_user": user, "reason": reason},
+		)
+		notify_administrators(
+			_("Single sign-on: {0} impersonates {1}").format(impersonator, user),
+			_("{0} opened a session as {1}, allowed by sso_allow_impersonation. Reason given: {2}").format(
+				impersonator, user, reason
+			),
+		)
+		return
+
+	log_audit_event(
+		event_type="Impersonation Refused",
+		status="Refused",
+		user=impersonator,
+		details={"impersonated_user": user, "reason": reason},
+	)
+	notify_administrators(
+		_("Single sign-on: impersonation refused for {0}").format(impersonator),
+		_("{0} tried to impersonate {1}.").format(impersonator, user),
+	)
+	if not frappe.in_test:
+		# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- reviewed: the refusal below rolls the request back, which would lose the record of it.
+		frappe.db.commit()
+
+	frappe.throw(
+		_("Impersonation is not allowed on this site: every session is opened by the identity provider."),
 		exc=frappe.PermissionError,
 	)

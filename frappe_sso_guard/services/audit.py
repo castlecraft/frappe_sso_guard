@@ -2,13 +2,24 @@
 # For license information, please see license.txt
 
 import json
+import logging
+from datetime import UTC, datetime
 from typing import Any
 
 import frappe
+from frappe.utils import logger as frappe_logger
 from frappe.utils import now_datetime
 from frappe.utils.data import escape_html
 
 LOGGER_NAME = "frappe_sso_guard"
+
+
+def get_audit_logger() -> logging.Logger:
+	"""frappe.logger, held at INFO: Frappe's own level, ERROR in production, would drop Login Success and every
+	other event the SOC must get. FRAPPE_STREAM_LOGGING and FRAPPE_LOG_FORMAT choose where and how it writes."""
+	logger = frappe.logger(LOGGER_NAME)
+	logger.setLevel(logging.INFO)
+	return logger
 
 
 def log_audit_event(
@@ -22,23 +33,19 @@ def log_audit_event(
 ) -> None:
 	"""Logs an identity / SSO security event dual-written to:
 
-	1. SSO Identity Assignment Log DocType (in-Frappe audit trail), unless persist is False
-	2. stdout stream via frappe.logger for SOC log forwarding.
+	1. the frappe_sso_guard logger, for the SOC;
+	2. SSO Identity Assignment Log DocType (in-Frappe audit trail), unless persist is False.
 
-	Requests nobody has authenticated pass persist=False, so a forged callback cannot grow the table.
+	Requests nobody has authenticated pass persist=False, so a forged callback cannot grow the table, and so do
+	events too frequent to keep there.
 	"""
 	if not ip_address:
-		try:
-			ip_address = frappe.local.request_ip if hasattr(frappe.local, "request_ip") else None
-		except Exception:
-			ip_address = None
+		ip_address = getattr(frappe.local, "request_ip", None)
 
 	details_dict = details or {}
 	details_json = json.dumps(details_dict, default=str)
 
-	# 1. Write structured log to stdout for SOC container capture
-	structured_log = {
-		"timestamp": now_datetime().isoformat(),
+	fields = {
 		"event": "sso_audit",
 		"event_type": event_type,
 		"status": status,
@@ -47,16 +54,26 @@ def log_audit_event(
 		"ip_address": ip_address,
 		"details": details_dict,
 	}
+	level = logging.WARNING if status in ("Refused", "Error") else logging.INFO
 	try:
-		logger = frappe.logger(LOGGER_NAME, stream_only=True)
-		log_line = json.dumps(structured_log, default=str)
-		if status in ("Refused", "Error"):
-			logger.warning(log_line)
+		if getattr(frappe_logger, "json_logging", False):
+			# FRAPPE_LOG_FORMAT=json, Frappe 16.64 and later: the line gets the time in UTC and the site, and the
+			# fields at its top level.
+			get_audit_logger().log(level, event_type, extra=fields)
 		else:
-			logger.info(log_line)
+			# One bench serves several sites, so the line names its own, and its time is UTC whatever the site's.
+			line = {
+				"timestamp": datetime.now(UTC).isoformat(),
+				"site": getattr(frappe.local, "site", None),
+				**fields,
+			}
+			get_audit_logger().log(level, json.dumps(line, default=str))
 	except Exception:
-		# Fallback to standard python print to stdout if frappe.logger unavailable
-		print(f"[{LOGGER_NAME}] {json.dumps(structured_log, default=str)}", flush=True)
+		# Such as a log file that cannot be opened: the sign-in goes on, and the Error Log shows it.
+		try:
+			frappe.log_error(title="SSO audit logger failure")
+		except Exception:
+			pass
 
 	if not persist:
 		return

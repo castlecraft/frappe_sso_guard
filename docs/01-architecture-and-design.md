@@ -70,8 +70,9 @@ Administrator and Guest can never sign in this way, and a disabled user is refus
 - **Guest**: Allowed (required for logout and setup).
 - **CLI Maintenance**: Allowed with no web request behind it (permits `bench browse`), then logged and notified.
 - **OIDC Sessions**: Allowed when opened by `handle_callback` (`frappe.flags.oidc_session_authorized`).
+- **Impersonation**: Allowed only when the site config sets `sso_allow_impersonation` (`frappe.flags.sso_impersonation_authorized`, set by the app's `impersonate`).
 - **When `force_sso = 1`**: Blocks every other web session, apart from the break-glass account's.
-- **When `force_sso = 0`**: Blocks the same for a User bound to the identity provider or holding an administrative role.
+- **When `force_sso = 0`**: Blocks the same for a User bound to the identity provider or holding an administrative role. An account named in `sso_password_users` is allowed with a password, and logged as `Password Sign-In Allowed`, unless it is bound to the identity provider.
 
 ### 4. Absolute Session End
 Frappe's **Session Expiry** is an idle timeout: every request pushes it back, so an active session may never end, and someone disabled at the identity provider could keep working. Each session opened by `handle_callback` therefore also ends at a fixed time, which sends the user back through the identity provider.

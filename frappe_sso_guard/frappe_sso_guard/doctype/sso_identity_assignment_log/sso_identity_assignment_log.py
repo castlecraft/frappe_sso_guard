@@ -18,6 +18,7 @@ class SSOIdentityAssignmentLog(Document):
 		details: DF.Code | None
 		event_type: DF.Literal[
 			"Login Success",
+			"Logout",
 			"Session Refused",
 			"Admin CLI Bypass",
 			"User Bound",
@@ -34,6 +35,8 @@ class SSOIdentityAssignmentLog(Document):
 			"Site Settings Aligned",
 			"Team Added",
 			"Team Removed",
+			"Impersonation Refused",
+			"Impersonation Allowed",
 		]
 		idp_identifier: DF.Data | None
 		ip_address: DF.Data | None
