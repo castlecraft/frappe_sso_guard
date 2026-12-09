@@ -103,6 +103,26 @@ class TestSessionGuard(unittest.TestCase):
 			if hasattr(frappe.local, "http_request"):
 				delattr(frappe.local, "http_request")
 
+	def test_logout_is_logged(self):
+		self.assertIn("frappe_sso_guard.guard.session_guard.log_logout", frappe.get_hooks("on_logout"))
+		with (
+			patch.dict(frappe.session, {"user": "sso.person@example.org"}),
+			patch("frappe_sso_guard.guard.session_guard.log_audit_event") as log,
+		):
+			log_logout(MagicMock())
+		log.assert_called_once_with(event_type="Logout", status="Success", user="sso.person@example.org")
+
+	def test_logout_is_not_logged_for_guest_or_without_an_identity_provider(self):
+		with patch("frappe_sso_guard.guard.session_guard.log_audit_event") as log:
+			with patch.dict(frappe.session, {"user": "Guest"}):
+				log_logout(MagicMock())
+			with (
+				patch.dict(frappe.session, {"user": "sso.person@example.org"}),
+				patch.dict(frappe.conf, {"sso_issuer": ""}),
+			):
+				log_logout(MagicMock())
+		log.assert_not_called()
+
 
 class TestImpersonation(unittest.TestCase):
 	def test_impersonate_routes_to_the_guard(self):
@@ -166,22 +186,3 @@ class TestImpersonation(unittest.TestCase):
 			impersonate("someone@example.com", "support")
 
 		frappe_impersonate.assert_called_once_with("someone@example.com", "support")
-	def test_logout_is_logged(self):
-		self.assertIn("frappe_sso_guard.guard.session_guard.log_logout", frappe.get_hooks("on_logout"))
-		with (
-			patch.dict(frappe.session, {"user": "sso.person@example.org"}),
-			patch("frappe_sso_guard.guard.session_guard.log_audit_event") as log,
-		):
-			log_logout(MagicMock())
-		log.assert_called_once_with(event_type="Logout", status="Success", user="sso.person@example.org")
-
-	def test_logout_is_not_logged_for_guest_or_without_an_identity_provider(self):
-		with patch("frappe_sso_guard.guard.session_guard.log_audit_event") as log:
-			with patch.dict(frappe.session, {"user": "Guest"}):
-				log_logout(MagicMock())
-			with (
-				patch.dict(frappe.session, {"user": "sso.person@example.org"}),
-				patch.dict(frappe.conf, {"sso_issuer": ""}),
-			):
-				log_logout(MagicMock())
-		log.assert_not_called()
