@@ -1,6 +1,7 @@
 # Copyright (c) 2026, International Committee of the Red Cross and contributors
 # For license information, please see license.txt
 
+import json
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -9,6 +10,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from frappe.core.doctype.user.user import generate_keys
 from frappe.tests import IntegrationTestCase
 
+from frappe_sso_guard.services.audit import get_audit_logger
 from frappe_sso_guard.tests.utils import SERVICE_ISSUER, ServiceAccountSite
 
 
@@ -43,6 +45,24 @@ class TestServiceAccounts(ServiceAccountSite, IntegrationTestCase):
 		other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 		with patch.object(self, "key", other_key):
 			self.assertEqual(self.get(self._token()).status_code, 401)
+
+	def test_accepted_and_refused_tokens_are_logged_for_the_soc(self):
+		with self.assertLogs(get_audit_logger(), "INFO") as logs:
+			self.assertEqual(self.get(self._token()).status_code, 200)
+			self.assertEqual(self.get(self._token(aud="another-api")).status_code, 401)
+		events = [json.loads(record.getMessage()) for record in logs.records]
+		accepted, refused = [event for event in events if event["event_type"].startswith("Service Token")]
+
+		self.assertEqual(accepted["event_type"], "Service Token Accepted")
+		self.assertEqual(accepted["user"], self.email)
+		self.assertEqual(accepted["details"]["client_id"], self.client_id)
+		self.assertEqual(refused["event_type"], "Service Token Refused")
+		self.assertEqual(refused["status"], "Refused")
+		self.assertEqual(refused["details"]["reason"], "InvalidAudienceError")
+		# One comes with each call, and the other authenticates nobody: neither is kept in the table.
+		self.assertFalse(
+			frappe.db.exists("SSO Identity Assignment Log", {"event_type": ("like", "Service Token%")})
+		)
 
 	def test_revoking_mapping_or_disabling_user_rejects_existing_token(self):
 		token = self._token()

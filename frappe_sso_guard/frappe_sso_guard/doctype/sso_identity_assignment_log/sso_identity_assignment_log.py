@@ -18,6 +18,7 @@ class SSOIdentityAssignmentLog(Document):
 		details: DF.Code | None
 		event_type: DF.Literal[
 			"Login Success",
+			"Logout",
 			"Session Refused",
 			"Admin CLI Bypass",
 			"User Bound",

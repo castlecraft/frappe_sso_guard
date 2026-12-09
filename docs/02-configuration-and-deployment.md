@@ -72,6 +72,36 @@ Two settings limit a session opened through single sign-on, and whichever limit 
 
 See [Absolute Session End](01-architecture-and-design.md#4-absolute-session-end) for how the end is enforced and its known limits.
 
+### Idle timeout with Entra ID
+
+The idle timeout is **Session Expiry** in System Settings. Entra ID has no idle timeout for an application, so the site sets it, and each site sets its own.
+
+To end a session after 30 minutes without activity:
+
+1. Open **System Settings** on the site, as a System Manager.
+2. Set **Session Expiry** to `00:30`.
+3. Save. Sessions open from then on get the new timeout. A session already open keeps the timeout it was given.
+
+Or from the bench:
+
+```bash
+bench --site <site> execute frappe.db.set_single_value --args "['System Settings', 'session_expiry', '00:30']"
+```
+
+Do this on each site. Leave **Session Max Lifetime (Hours)** at 12, or lower, for the absolute end.
+
+**What happens at the timeout.** Frappe ends its session, and the next page sends the person to Entra ID. Entra ID signs them in again **without a question** if its own session in the browser is still valid, or if the device holds a Microsoft sign-in, such as a work-managed Windows device. The person then sees the page again at once. The Frappe session ended, and the audit log shows a new **Login Success**, but the person proved nothing again.
+
+**To make the person sign in again**, set how often Entra ID asks in a Conditional Access policy for the application: its session control **Sign-in frequency**. The Entra ID administrators own this policy. Its options and the licence it needs are Microsoft's, so check them against Microsoft's documentation for the tenant.
+
+| You need | Set |
+|---|---|
+| The Frappe session ends after 30 minutes without activity | **Session Expiry** `00:30` on each site |
+| The Frappe session ends 12 hours after sign-in, however active | **Session Max Lifetime (Hours)** `12` |
+| The person proves who they are again after a time | Conditional Access **Sign-in frequency** on the application, in Entra ID |
+
+Keycloak has an idle timeout of its own, **SSO Session Idle** in the realm's session settings. Set it equal to **Session Expiry**: the longer of the two is the one after which a person has to sign in again.
+
 ---
 
 ## 4. Closing the Other Sign-In Paths
@@ -202,6 +232,36 @@ Known limits:
 ## 11. Audit Log
 
 **SSO Identity Assignment Log** is append-only: no role can create, change or delete an entry, the controller refuses Administrator too, and nothing clears old entries. The requirement is 7 years. Each entry is also written as a structured line to the pod's logs for the SOC, whose copy is the evidence: a database administrator can still change this table.
+
+Each event also goes to Frappe's logger `frappe_sso_guard`, at INFO, or at WARNING when the status is `Refused` or `Error`. The app holds this logger at INFO: Frappe's own level, ERROR in production, would drop `Login Success` and the other INFO events.
+
+[Frappe's structured logs](https://docs.frappe.io/framework/user/en/logging#structured-logs) choose where the lines go and their format. Set these environment variables on the web server and on the workers:
+
+| Variable | Effect on the audit lines |
+|---|---|
+| `FRAPPE_STREAM_LOGGING=1` | To stderr, where the pod's log collector reads them. Without it, to `logs/frappe_sso_guard.log` and `sites/<site>/logs/frappe_sso_guard.log`, which keep 20 files of 100 KB |
+| `FRAPPE_LOG_FORMAT=json` | Frappe 16.64 and later: one JSON object per line, with `timestamp` in UTC, `level`, `logger`, `site`, `message` (the event type), and the keys below at the top level |
+
+Without `FRAPPE_LOG_FORMAT=json`, or before Frappe 16.64, a line is Frappe's text line, `<time> <LEVEL> frappe_sso_guard`, then the event as one JSON object with its own `timestamp` in UTC and `site`. For the SOC, set both variables.
+
+The keys of an event:
+
+| Key | Value |
+|---|---|
+| `event` | Always `sso_audit` |
+| `event_type`, `status` | As in the table |
+| `user`, `idp_identifier`, `ip_address` | As in the table, when known. `idp_identifier` is `sub` from Keycloak and `oid:tid` from Entra ID |
+| `details` | What the event adds. `Login Success` gives `acr` and `amr`, how the person signed in |
+
+If the logger fails, for example on a log file it cannot open, the sign-in goes on and the Error Log shows the failure.
+
+Three events go to the logger only, never to the table:
+
+- **Service Token Accepted**: each API call made with a service token. It gives the client and the path.
+- **Service Token Refused**: a token that names the site's issuer but fails a check. It gives the reason, such as `InvalidAudienceError` for a token issued to another site, and never the token.
+- **Session Refused**, when nobody has authenticated, such as a forged callback.
+
+A person's own logout is `Logout`. An expired session, or one that an administrator clears, writes no event.
 
 ---
 

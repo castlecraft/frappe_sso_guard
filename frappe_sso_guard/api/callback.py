@@ -29,7 +29,7 @@ from frappe_sso_guard.services.idp import (
 	verify_id_token,
 )
 from frappe_sso_guard.services.team_membership import read_groups, set_teams
-from frappe_sso_guard.services.user_matching import SignInRefused, find_or_bind_user
+from frappe_sso_guard.services.user_matching import SignInRefused, find_or_bind_user, get_user_immutable_id
 
 FLOW_CACHE_PREFIX = "frappe_sso_guard_flow"
 FLOW_COOKIE_PREFIX = "sso_flow_"
@@ -170,7 +170,13 @@ def handle_callback(code: str | None = None, state: str | None = None, error: st
 	frappe.flags.oidc_session_authorized = True
 	frappe.local.login_manager.login_as(user, session_end=_get_session_end(config["session_max_hours"]))
 	log_audit_event(
-		event_type="Login Success", status="Success", user=user, details={"iat": claims.get("iat")}
+		event_type="Login Success",
+		status="Success",
+		user=user,
+		# The identifier the binding holds: sub from Keycloak, oid:tid from Entra ID, already checked above.
+		idp_identifier=get_user_immutable_id(claims, config["idp_type"]),
+		# How the person proved who they are: acr from Keycloak, amr from Entra ID.
+		details={"iat": claims.get("iat"), "acr": claims.get("acr"), "amr": claims.get("amr")},
 	)
 
 	# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- reviewed: Frappe rolls back a GET request, which would lose the session, the user and the log.
