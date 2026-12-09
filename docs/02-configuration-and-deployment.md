@@ -16,12 +16,13 @@ Add the following keys to your site's `site_config.json`:
 - **`force_sso`** (`1` or `0`):
   - Neither applies to a site without `sso_issuer`: with no identity provider to sign in through, the guard holds no one to it, and every user signs in as without the app.
   - `1`, the default when the key is absent: only the identity provider opens a web session, apart from the break-glass account. See [Closing the Other Sign-In Paths](#4-closing-the-other-sign-in-paths).
-  - `0`: For a site whose users include people the identity provider does not know. Others may use a password or email link, but a User bound to the identity provider, or holding System Manager, UCM Administrator or UCM Data Manager, is still refused any session the identity provider did not open. That includes Administrator, on a development or demo site too: use `bench browse`, or name the account in `sso_break_glass_user`.
+  - `0`: For a site whose users include people the identity provider does not know. Others may use a password or email link, but a User bound to the identity provider, or holding System Manager, UCM Administrator or UCM Data Manager, is still refused any session the identity provider did not open. That includes Administrator, on a development or demo site too: use `bench browse`, or name the account in `sso_break_glass_user`. For the demo accounts of a development or test site, see `sso_password_users`.
 - **`sso_issuer`** (required): Pinned issuer URL, exactly as the `iss` claim and the discovery document give it. Sign-in is refused without it. The authorization, token and key endpoints all come from this issuer's discovery document, whatever the Social Login Key says.
   - Keycloak: `https://<host>/realms/<realm>`
   - Entra ID: `https://login.microsoftonline.com/<tenant-id>/v2.0`
 - **`sso_provider_key`**: Name of the Frappe `Social Login Key` record, when **SSO Identity Settings** names none.
 - **`sso_break_glass_user`**: The one account that can use a password. See [Break-Glass Account](#5-break-glass-account).
+- **`sso_password_users`**: For development and test sites only: the accounts that may use a password with `force_sso` at `0`, an administrative role included. See [Demo accounts on development and test sites](#demo-accounts-on-development-and-test-sites).
 - **`sso_allow_impersonation`** (`1` or `0`, `0` when absent): `1` gives back Frappe's **Impersonate**, to Administrator and anyone with the "impersonate" permission on User. Each impersonation goes to the identity log as `Impersonation Allowed` and the administrators are notified. See [Closing the Other Sign-In Paths](#4-closing-the-other-sign-in-paths).
 - **`sso_session_max_hours_limit`**: The longest session the site allows, 12 hours when absent. See [Session Lifetime](#3-session-lifetime).
 - **`sso_mfa_values`**, **`sso_mfa_claim`**: The multi-factor authentication a token must show. See [Multi-Factor Authentication](#7-multi-factor-authentication).
@@ -127,7 +128,7 @@ Changing `force_sso` runs no code: after setting it to 1 on a running site, run 
 
 Leave **Disable Username/Password Login** in System Settings **off**. Frappe applies it to every account before checking the password, so it would also lock out the break-glass account. The password form at `/login?break-glass=1` is therefore only a page: the session guard still refuses everyone but the break-glass account, whatever address they came from.
 
-With `force_sso` at 0, `/login` shows the form again. A User bound to the identity provider or holding an administrative role is still refused any session the provider did not open.
+With `force_sso` at 0, `/login` shows the form again. A User bound to the identity provider or holding an administrative role is still refused any session the provider did not open. The only exceptions are the break-glass account, `bench browse` and, on a development or test site, the demo accounts named in `sso_password_users` (see [Demo accounts on development and test sites](#demo-accounts-on-development-and-test-sites)).
 
 ---
 
@@ -144,6 +145,37 @@ bench --site <site-name> set-config sso_break_glass_user <user>
 - Every sign-in by this account is written to the SSO Identity Assignment Log and emailed to **Admin Notification Emails**, so fill that field in.
 - Consider two-factor authentication and **Restrict IP** on the account as well.
 - Reconciliation never disables it.
+
+### Demo accounts on development and test sites
+
+To let the demo accounts of a development or test site sign in with a password, do these steps on the server:
+
+1. Make sure the site has `force_sso` at `0`. The setting has no effect with `force_sso` at `1`.
+2. Name the demo accounts in `sso_password_users`, as a list of patterns. In a pattern, `*` stands for any text. Keep the pattern narrow:
+
+   ```bash
+   bench --site <site-name> set-config sso_password_users '["data.manager.*@example.org"]' --parse
+   ```
+
+3. Sign in with a demo account at `/login`. The change can take 60 seconds to apply on a running server.
+
+To stop it, set an empty list:
+
+```bash
+bench --site <site-name> set-config sso_password_users '[]' --parse
+```
+
+**Why it is necessary.** With `force_sso` at `0`, the guard still refuses a password to every account with an administrative role (System Manager, UCM Administrator or UCM Data Manager). Thus the demo Data Managers of a test site cannot sign in when the site has an identity provider.
+
+**Never set it on a site with real people.** A System Manager can create an account that matches the pattern and give it any role. The site config is used because only a person with shell access can change it.
+
+Details:
+
+- A pattern is compared with the user ID of the account. For all accounts except Administrator, the user ID is the email address. Upper and lower case are the same.
+- Use `--parse`. Without it, the value is read as one pattern, not as a list.
+- An account bound to the identity provider is always refused, whatever the pattern.
+- The break-glass account keeps its own rule: each sign-in is logged and emailed.
+- Each sign-in that the setting allows goes to the SSO Identity Assignment Log as `Password Sign-In Allowed`, with the status Warning. It is not emailed, because demo accounts sign in all day.
 
 ---
 

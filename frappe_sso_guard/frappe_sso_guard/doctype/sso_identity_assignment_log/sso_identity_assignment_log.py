@@ -26,6 +26,7 @@ class SSOIdentityAssignmentLog(Document):
 			"API Key Alert",
 			"User Created",
 			"Break-Glass Login",
+			"Password Sign-In Allowed",
 			"Inactive Users Report Sent",
 			"User Disabled",
 			"Reconciliation Run",
@@ -34,6 +35,8 @@ class SSOIdentityAssignmentLog(Document):
 			"Site Settings Aligned",
 			"Team Added",
 			"Team Removed",
+			"Impersonation Refused",
+			"Impersonation Allowed",
 		]
 		idp_identifier: DF.Data | None
 		ip_address: DF.Data | None

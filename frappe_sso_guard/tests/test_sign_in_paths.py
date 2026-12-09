@@ -125,6 +125,15 @@ class TestRequests(SignInPathsTestCase):
 		self.assertEqual(self._login(BREAK_GLASS).status_code, 200)
 		self.assertTrue(self._logged("Break-Glass Login", BREAK_GLASS))
 
+	def test_not_forced_lets_an_administrator_sso_password_users_names_in_and_logs_it(self):
+		# The site config is per thread, and a whole request runs on its own, so the reader is patched.
+		self._start_patches(
+			*_force_sso(False), patch.object(session_guard, "may_use_password", return_value=True)
+		)
+		response = self._login(USER)
+		self.assertEqual(response.status_code, 200, response.get_data(as_text=True)[:300])
+		self.assertTrue(self._logged("Password Sign-In Allowed", USER))
+
 	def test_not_forced_allows_a_password_login(self):
 		self._start_patches(*_force_sso(False), _not_an_administrator())
 		self.assertEqual(self._login(USER).status_code, 200)

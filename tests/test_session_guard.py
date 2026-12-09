@@ -120,6 +120,66 @@ def test_break_glass_account_is_allowed_when_sso_is_not_forced_though_an_adminis
 	assert audit.log.call_args.kwargs["event_type"] == "Break-Glass Login"
 
 
+DEMO_MANAGER = "data.manager.afg.1@example.org"
+
+
+def password_users(mock_frappe, value, force_sso=0):
+	"""A demo Data Manager, and the site config naming value in sso_password_users."""
+	mock_frappe.conf["force_sso"] = force_sso
+	mock_frappe.conf["sso_password_users"] = value
+	mock_frappe.get_roles.return_value = ["Desk User", "UCM Data Manager"]
+
+
+@pytest.mark.parametrize("value", [["*@example.org"], ["DATA.MANAGER.*@EXAMPLE.ORG"], "*@example.org"])
+def test_an_administrator_named_in_sso_password_users_signs_in_by_password(mock_frappe, audit, value):
+	"""A list from set-config --parse, a pattern in another case, or one pattern set without --parse."""
+	password_users(mock_frappe, value)
+
+	enforce_session_guard(login_as(DEMO_MANAGER))
+
+	assert audit.log.call_args.kwargs["event_type"] == "Password Sign-In Allowed"
+	assert audit.log.call_args.kwargs["status"] == "Warning"
+	audit.notify.assert_not_called()
+
+
+@pytest.mark.parametrize(
+	"value",
+	[
+		["*@icrc.org"],
+		[],
+		None,
+		# Set without --parse: the text of a list is one pattern, which matches nobody, never one per character
+		'["*@example.org"]',
+	],
+)
+def test_an_administrator_sso_password_users_does_not_name_is_refused(mock_frappe, value):
+	password_users(mock_frappe, value)
+	with pytest.raises(frappe.PermissionError):
+		enforce_session_guard(login_as(DEMO_MANAGER))
+
+
+def test_sso_password_users_does_not_apply_when_sso_is_forced(mock_frappe):
+	password_users(mock_frappe, ["*@example.org"], force_sso=1)
+	with pytest.raises(frappe.PermissionError):
+		enforce_session_guard(login_as(DEMO_MANAGER))
+
+
+def test_sso_password_users_does_not_let_in_an_account_bound_to_the_identity_provider(mock_frappe):
+	password_users(mock_frappe, ["*@example.org"])
+	mock_frappe.db.exists.return_value = True
+	with pytest.raises(frappe.PermissionError):
+		enforce_session_guard(login_as(DEMO_MANAGER))
+
+
+def test_the_break_glass_account_stays_break_glass_when_sso_password_users_names_it(mock_frappe, audit):
+	password_users(mock_frappe, ["*@example.com"])
+
+	enforce_session_guard(login_as(BREAK_GLASS))
+
+	assert audit.log.call_args.kwargs["event_type"] == "Break-Glass Login"
+	audit.notify.assert_called_once()
+
+
 def test_refusal_is_logged_notified_and_committed_before_the_rollback(mock_frappe, audit):
 	mock_frappe.conf["force_sso"] = 1
 	mock_frappe.in_test = False

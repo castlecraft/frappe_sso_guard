@@ -1,6 +1,8 @@
 # Copyright (c) 2026, International Committee of the Red Cross and contributors
 # For license information, please see license.txt
 
+from fnmatch import fnmatchcase
+
 import frappe
 from frappe import _
 from frappe.utils import cint
@@ -30,6 +32,17 @@ def get_break_glass_user() -> str | None:
 
 def is_break_glass_user(user: str | None) -> bool:
 	return bool(user) and user == get_break_glass_user()
+
+
+def may_use_password(user: str) -> bool:
+	"""sso_password_users, for development and test sites: the accounts that may sign in with a password while
+	force_sso is 0, an administrative role included, such as demo accounts. In the site config, so that only shell
+	access opens it."""
+	patterns = (frappe.conf or {}).get("sso_password_users") or []
+	if isinstance(patterns, str):
+		# Set without --parse: one pattern, not one per character, of which "*" would match everyone.
+		patterns = [patterns]
+	return any(fnmatchcase(user.lower(), str(pattern).lower()) for pattern in patterns)
 
 
 def is_impersonation_allowed() -> bool:
@@ -76,7 +89,8 @@ def enforce_session_guard(login_manager):
 	  path opened it: password, email link, reset key or invitation.
 	- When force_sso == 0: The same for a User bound to the identity provider or holding an
 	  administrative role, so that a site that also serves people the provider does not know leaves
-	  its staff and administrators no way around it.
+	  its staff and administrators no way around it. An account sso_password_users names is let through
+	  all the same, unless it is bound to the identity provider: development and test sites' demo accounts.
 	"""
 	user = login_manager.user
 
@@ -105,8 +119,18 @@ def enforce_session_guard(login_manager):
 	if getattr(frappe.flags, "sso_impersonation_authorized", False):
 		return
 
-	if not is_sso_forced() and not is_bound_to_identity_provider(user) and not holds_admin_role(user):
-		return
+	if not is_sso_forced() and not is_bound_to_identity_provider(user):
+		if not holds_admin_role(user):
+			return
+		if may_use_password(user) and not is_break_glass_user(user):
+			# Logged, not mailed: on a test site the demo accounts sign in all day.
+			log_audit_event(
+				event_type="Password Sign-In Allowed",
+				status="Warning",
+				user=user,
+				details={"reason": "Named in sso_password_users"},
+			)
+			return
 
 	if is_break_glass_user(user):
 		log_audit_event(event_type="Break-Glass Login", status="Warning", user=user)

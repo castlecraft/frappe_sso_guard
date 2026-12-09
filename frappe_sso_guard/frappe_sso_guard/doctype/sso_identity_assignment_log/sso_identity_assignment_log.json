@@ -27,7 +27,7 @@
    "in_list_view": 1,
    "in_standard_filter": 1,
    "label": "Event Type",
-   "options": "Login Success\nLogout\nSession Refused\nAdmin CLI Bypass\nUser Bound\nEmail Changed\nAPI Key Alert\nUser Created\nBreak-Glass Login\nInactive Users Report Sent\nUser Disabled\nReconciliation Run\nReconciliation Aborted\nAPI Key Created\nSite Settings Aligned\nTeam Added\nTeam Removed\nImpersonation Refused\nImpersonation Allowed",
+   "options": "Login Success\nLogout\nSession Refused\nAdmin CLI Bypass\nUser Bound\nEmail Changed\nAPI Key Alert\nUser Created\nBreak-Glass Login\nPassword Sign-In Allowed\nInactive Users Report Sent\nUser Disabled\nReconciliation Run\nReconciliation Aborted\nAPI Key Created\nSite Settings Aligned\nTeam Added\nTeam Removed\nImpersonation Refused\nImpersonation Allowed",
    "reqd": 1
   },
   {
@@ -66,7 +66,7 @@
   }
  ],
  "links": [],
- "modified": "2026-12-08 12:00:00.000000",
+ "modified": "2026-12-08 15:00:00.000000",
  "modified_by": "Administrator",
  "module": "Frappe SSO Guard",
  "name": "SSO Identity Assignment Log",
