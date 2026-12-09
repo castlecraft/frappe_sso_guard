@@ -22,6 +22,7 @@ Add the following keys to your site's `site_config.json`:
   - Entra ID: `https://login.microsoftonline.com/<tenant-id>/v2.0`
 - **`sso_provider_key`**: Name of the Frappe `Social Login Key` record, when **SSO Identity Settings** names none.
 - **`sso_break_glass_user`**: The one account that can use a password. See [Break-Glass Account](#5-break-glass-account).
+- **`sso_allow_impersonation`** (`1` or `0`, `0` when absent): `1` gives back Frappe's **Impersonate**, to Administrator and anyone with the "impersonate" permission on User. Each impersonation goes to the identity log as `Impersonation Allowed` and the administrators are notified. See [Closing the Other Sign-In Paths](#4-closing-the-other-sign-in-paths).
 - **`sso_session_max_hours_limit`**: The longest session the site allows, 12 hours when absent. See [Session Lifetime](#3-session-lifetime).
 - **`sso_mfa_values`**, **`sso_mfa_claim`**: The multi-factor authentication a token must show. See [Multi-Factor Authentication](#7-multi-factor-authentication).
 - **`sso_directory_client_id`**, **`sso_directory_client_secret`**: The read-only credential for [Reconciliation](#8-reconciliation) and the [API key](#9-api-keys) check.
@@ -122,6 +123,7 @@ Changing `force_sso` runs no code: after setting it to 1 on a running site, run 
 | Password reset, setting a password | The password guard, for everyone but the break-glass account |
 | Welcome email | Switched off on every User |
 | User Invitation | Creation refused, pending ones expired; the session guard refuses one already sent |
+| Impersonation | Refused for everyone, Administrator included, before Frappe logs it or alerts the user. This applies as soon as `sso_issuer` is set, with `force_sso` at 0 too. Each attempt goes to the identity log as `Impersonation Refused`. `sso_allow_impersonation` at 1 allows it again |
 
 Leave **Disable Username/Password Login** in System Settings **off**. Frappe applies it to every account before checking the password, so it would also lock out the break-glass account. The password form at `/login?break-glass=1` is therefore only a page: the session guard still refuses everyone but the break-glass account, whatever address they came from.
 

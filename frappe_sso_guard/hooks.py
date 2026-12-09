@@ -19,6 +19,10 @@ on_logout = [
 ]
 update_website_context = "frappe_sso_guard.guard.login_page.redirect_login_page"
 
+override_whitelisted_methods = {
+	"frappe.core.doctype.user.user.impersonate": "frappe_sso_guard.guard.session_guard.impersonate",
+}
+
 # Lets an app holding teams ask whether this site takes their members from the identity provider.
 ucm_team_membership_from_idp = "frappe_sso_guard.services.team_membership.is_enabled"
 
