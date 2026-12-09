@@ -2,7 +2,7 @@
 
 This guide runs the app against a real Keycloak in [icrc-frappe-devcontainer-template](https://github.com/icrc/icrc-frappe-devcontainer-template), which ships one. Nothing in the template changes: its `frappe` realm stays as it is, and the app adds a realm of its own.
 
-**What was run, and what was not.** The test below and a run in a real browser pass against Keycloak 26.8.1, the template's version, in the template's image `quay.io/keycloak/keycloak:26.8.1`, with the bench in a separate container reaching it through `forward.py`. They also pass against 26.8.1 and 26.6.0 run from Keycloak's zip. The template's own Compose stack has **not** been started, so its service names and the steps in section 2 have not been run there. Entra ID has no local equivalent and is tested only against a mock.
+**What was run, and what was not.** The test below and a run in a real browser pass against Keycloak 26.8.1, the template's version until 26 November, in the template's image `quay.io/keycloak/keycloak:26.8.1`, with the bench in a separate container reaching it through `forward.py`. They also pass against 26.8.1 and 26.6.0 run from Keycloak's zip. The template's own Compose stack has **not** been started, so its service names and the steps in section 2 have not been run there. Against 26.8.2, its version since, `test_keycloak.py` and the two-instance test in section 4 pass from Keycloak's zip on a Frappe 16.52.0 bench; there the called instance was the same site served by a second process, so the two shared a database. Entra ID has no local equivalent and is tested only against a mock.
 
 ---
 
@@ -64,7 +64,7 @@ Open `http://dev.localhost:8000/login` and use **Login with keycloak_local**, or
 
 `sso.active` is in the group `/ucm/caseworkers`, and the others are in none. To try [Team Membership](02-configuration-and-deployment.md#12-team-membership), set **Identity Provider Group** on a UCM Team to that path and turn the setting on.
 
-The realm also holds `frappe-sso-guard-directory`, a service account with only `view-users`, which reconciliation uses.
+The realm also holds `frappe-sso-guard-directory`, a service account with only `view-users`, which reconciliation uses. It has the `kc-admin-api` client scope, which the Admin REST API requires from Keycloak 26.8.2; an older Keycloak ignores the scope's name on import.
 
 ## 4. The test
 
@@ -75,9 +75,28 @@ bench --site dev.localhost set-config allow_tests true
 bench --site dev.localhost run-tests --app frappe_sso_guard --module frappe_sso_guard.tests.test_keycloak
 ```
 
-The **Full Server Tests** pull-request job starts a disposable Keycloak 26.6.0 with a generated admin password. It exercises the client-credentials exchange and checks that Frappe returns the mapped service user. The UCM team test additionally requires UCM on the test site.
+The **Full Server Tests** pull-request job starts a disposable Keycloak 26.8.2, the template's version, with a generated admin password. It exercises the client-credentials exchange and checks that Frappe returns the mapped service user. The UCM team test additionally requires UCM on the test site.
 
 For a local run, set `KEYCLOAK_PASSWORD` and point `KEYCLOAK_URL` at the test server (default `http://localhost:8080`). Without a password the class skips. Once you supply one, an unreachable Keycloak fails the run.
+
+### Two instances
+
+[`frappe_sso_guard/tests/test_two_instances.py`](../frappe_sso_guard/tests/test_two_instances.py) has one site call another over HTTP with a real Keycloak token: the called site sees the mapped user, a token for another audience is refused, and an expired one is refused and replaced. It creates and deletes its own realm, `frappe-sso-guard-peer`, and takes about a minute and a half, as an expired token is refused only once the 60 seconds allowed for clock skew have passed.
+
+The called site has its own database and its own server. In the dev container, where both sites reach Keycloak at `keycloak:8080`, so no forwarder is needed:
+
+```bash
+bash development/create-site.sh peer.localhost
+bench --site peer.localhost set-config sso_issuer http://keycloak:8080/realms/frappe-sso-guard-peer
+bench --site peer.localhost set-config sso_service_token_audience frappe-peer-instance
+bench --site peer.localhost serve --port 8001 --noreload &
+
+KEYCLOAK_URL=http://keycloak:8080 KEYCLOAK_PASSWORD="<Keycloak's admin password>" \
+SSO_PEER_SITE=peer.localhost SSO_PEER_URL=http://127.0.0.1:8001 \
+bench --site dev.localhost run-tests --app frappe_sso_guard --module frappe_sso_guard.tests.test_two_instances
+```
+
+Without `SSO_PEER_SITE` and `SSO_PEER_URL` the class skips. The pull-request job runs it the same way, with a second site served on port 8001.
 
 ## 5. Without a container
 
@@ -91,6 +110,8 @@ bin/kc.sh start-dev --http-port=8080
 Add `--http-management-port` with a free port if the bench's realtime server holds 9000. The bench and the browser then share `localhost:8080`, so no forwarder is needed. Set `KEYCLOAK_PASSWORD` to the same password and go on from `setup_keycloak`.
 
 ## 6. What Keycloak showed
+
+- **From Keycloak 26.8.2 the Admin REST API refuses a token without the `kc-admin-api` client scope**, with a 401, under CVE-2026-19688. The directory reader's token had `view-users` and was refused all the same, so reconciliation stopped. The test realm's directory client now has the scope as a default; Keycloak 26.8.1 and older ignore its name on import.
 
 - **Someone in no group gets no `groups` claim at all**, not an empty list.
 - **Logging out takes two clicks.** Keycloak asks "Do you want to log out?", because the request carries no ID token and the app does not keep one.

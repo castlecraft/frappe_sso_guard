@@ -73,6 +73,36 @@ Two settings limit a session opened through single sign-on, and whichever limit 
 
 See [Absolute Session End](01-architecture-and-design.md#4-absolute-session-end) for how the end is enforced and its known limits.
 
+### Idle timeout with Entra ID
+
+The idle timeout is **Session Expiry** in System Settings. Entra ID has no idle timeout for an application, so the site sets it, and each site sets its own.
+
+To end a session after 30 minutes without activity:
+
+1. Open **System Settings** on the site, as a System Manager.
+2. Set **Session Expiry** to `00:30`.
+3. Save. Sessions open from then on get the new timeout. A session already open keeps the timeout it was given.
+
+Or from the bench:
+
+```bash
+bench --site <site> execute frappe.db.set_single_value --args "['System Settings', 'session_expiry', '00:30']"
+```
+
+Do this on each site. Leave **Session Max Lifetime (Hours)** at 12, or lower, for the absolute end.
+
+**What happens at the timeout.** Frappe ends its session, and the next page sends the person to Entra ID. Entra ID signs them in again **without a question** if its own session in the browser is still valid, or if the device holds a Microsoft sign-in, such as a work-managed Windows device. The person then sees the page again at once. The Frappe session ended, and the audit log shows a new **Login Success**, but the person proved nothing again.
+
+**To make the person sign in again**, set how often Entra ID asks in a Conditional Access policy for the application: its session control **Sign-in frequency**. The Entra ID administrators own this policy. Its options and the licence it needs are Microsoft's, so check them against Microsoft's documentation for the tenant.
+
+| You need | Set |
+|---|---|
+| The Frappe session ends after 30 minutes without activity | **Session Expiry** `00:30` on each site |
+| The Frappe session ends 12 hours after sign-in, however active | **Session Max Lifetime (Hours)** `12` |
+| The person proves who they are again after a time | Conditional Access **Sign-in frequency** on the application, in Entra ID |
+
+Keycloak has an idle timeout of its own, **SSO Session Idle** in the realm's session settings. Set it equal to **Session Expiry**: the longer of the two is the one after which a person has to sign in again.
+
 ---
 
 ## 4. Closing the Other Sign-In Paths
@@ -154,7 +184,7 @@ On Keycloak, `acr` also falls when a sign-in reuses an existing Keycloak session
 A job disables in Frappe each bound User the identity provider has disabled or removed. It does not delete them, so their records and audit trail stay, and it ends their sessions.
 
 1. Create a read-only credential at the identity provider, and put it in the site config:
-   - Keycloak: a client with a service account holding `view-users`.
+   - Keycloak: a client with a service account holding `view-users`. From Keycloak 26.8.2, also add the `kc-admin-api` client scope to it as a default scope: the Admin REST API now refuses a token without it, with a 401, and reconciliation stops.
    - Entra ID: an application with the Graph application permission `User.Read.All`.
 2. Turn on **Enable Reconciliation** in SSO Identity Settings.
 3. Use **Run Reconciliation** on that page, or set **Reconciliation Schedule**: Every 15 Minutes, Hourly or Daily.
@@ -205,6 +235,36 @@ Known limits:
 
 **SSO Identity Assignment Log** is append-only: no role can create, change or delete an entry, the controller refuses Administrator too, and nothing clears old entries. The requirement is 7 years. Each entry is also written as a structured line to the pod's logs for the SOC, whose copy is the evidence: a database administrator can still change this table.
 
+Each event also goes to Frappe's logger `frappe_sso_guard`, at INFO, or at WARNING when the status is `Refused` or `Error`. The app holds this logger at INFO: Frappe's own level, ERROR in production, would drop `Login Success` and the other INFO events.
+
+[Frappe's structured logs](https://docs.frappe.io/framework/user/en/logging#structured-logs) choose where the lines go and their format. Set these environment variables on the web server and on the workers:
+
+| Variable | Effect on the audit lines |
+|---|---|
+| `FRAPPE_STREAM_LOGGING=1` | To stderr, where the pod's log collector reads them. Without it, to `logs/frappe_sso_guard.log` and `sites/<site>/logs/frappe_sso_guard.log`, which keep 20 files of 100 KB |
+| `FRAPPE_LOG_FORMAT=json` | Frappe 16.64 and later: one JSON object per line, with `timestamp` in UTC, `level`, `logger`, `site`, `message` (the event type), and the keys below at the top level |
+
+Without `FRAPPE_LOG_FORMAT=json`, or before Frappe 16.64, a line is Frappe's text line, `<time> <LEVEL> frappe_sso_guard`, then the event as one JSON object with its own `timestamp` in UTC and `site`. For the SOC, set both variables.
+
+The keys of an event:
+
+| Key | Value |
+|---|---|
+| `event` | Always `sso_audit` |
+| `event_type`, `status` | As in the table |
+| `user`, `idp_identifier`, `ip_address` | As in the table, when known. `idp_identifier` is `sub` from Keycloak and `oid:tid` from Entra ID |
+| `details` | What the event adds. `Login Success` gives `acr` and `amr`, how the person signed in |
+
+If the logger fails, for example on a log file it cannot open, the sign-in goes on and the Error Log shows the failure.
+
+Three events go to the logger only, never to the table:
+
+- **Service Token Accepted**: each API call made with a service token. It gives the client and the path.
+- **Service Token Refused**: a token that names the site's issuer but fails a check. It gives the reason, such as `InvalidAudienceError` for a token issued to another site, and never the token.
+- **Session Refused**, when nobody has authenticated, such as a forged callback.
+
+A person's own logout is `Logout`. An expired session, or one that an administrator clears, writes no event.
+
 ---
 
 ## 12. Team Membership
@@ -233,7 +293,11 @@ Each change is logged as **Team Added** or **Team Removed**, with the team, the 
 - The changes are in the SSO Identity Assignment Log, kept as the rest of it is, and not in the Team's version history.
 - Entra ID's Graph lookup for too many groups is not built, so those people are refused.
 
-## 13. Keycloak service accounts
+## 13. Service accounts and calls between instances
+
+A system, or another Frappe instance, calls the Frappe API with a client-credentials access token from the identity provider, and Frappe treats it as a dedicated User a System Manager has mapped to that client.
+
+### Receiving calls, from Keycloak
 
 After updating an existing site, run `bench --site <site> migrate` to install the mapping DocType before enabling service tokens.
 
@@ -244,3 +308,34 @@ After updating an existing site, run `bench --site <site> migrate` to install th
 
 The mapping uses the signed issuer, client ID and subject. Email is optional. Disabling the mapping or Frappe User denies subsequent requests, including requests with an unexpired token. If Keycloak recreates the service account, verify its new subject and update the mapping. Keycloak client secrets stay with the caller.
 
+### Receiving calls, from Entra ID
+
+1. Register the receiving instance as an application. In its manifest, set `requestedAccessTokenVersion` to `2`. The app accepts v2.0 access tokens only: their issuer is the pinned `https://login.microsoftonline.com/<tenant-id>/v2.0` and their client is in `azp`. A v1.0 token has another issuer and is ignored.
+2. Give the receiving application an app role, and grant it to each calling application as an application permission, with admin consent.
+3. In the site's configuration, set `sso_service_token_audience` to the receiving application's **Application (client) ID**, which v2.0 tokens carry in `aud`. Set **Identity Provider Type** to Entra ID in SSO Identity Settings.
+4. Map each calling application in **SSO Service Account**: its Application (client) ID as the Client ID, and the `sub` of one of its tokens as the subject.
+
+Entra ID marks no access token with a type, so the app tells a token issued to an application from one issued for a person by its claims: it refuses a token with `scp`, the delegated scopes, or with an `idtyp` other than `app` where the registration emits that optional claim. Entra ID is tested against a mock only.
+
+### Calling another instance
+
+The calling instance holds a client of its own at the identity provider, in its site configuration, where the vault writes the rotated secret:
+
+```bash
+bench --site <site> set-config sso_service_client_id <client id>
+bench --site <site> set-config sso_service_client_secret <secret>
+```
+
+`sso_issuer` is the same pinned issuer as for sign-in. A call names the instance it is for by that instance's `sso_service_token_audience`:
+
+```python
+from frappe_sso_guard.services.service_calls import call_instance
+
+reply = call_instance("GET", "https://other.example.org/api/method/frappe.auth.get_logged_user", "frappe-other")
+```
+
+- **Keycloak** puts an audience in a token through a client scope. Give the calling client an optional client scope named after the audience, with an **Audience** mapper that adds it to access tokens; the app asks for that scope.
+- **Entra ID**: the app asks for `<audience>/.default`. Use the receiving application's Application (client) ID as the audience on both sides.
+- The token is kept for the site until 60 seconds before it expires. If the other instance answers 401, the token is replaced and the request sent once more, so a body must be data or JSON, not a stream.
+- A rotated secret is read from the site configuration at the next token request, once Frappe has reloaded it. A token already held stays valid until it expires.
+- The call carries the calling instance's own identity only. Calls made for a user, idempotency, queueing and what to do while the other instance is down are left to the callers.
