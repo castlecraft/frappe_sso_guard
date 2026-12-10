@@ -4,6 +4,7 @@
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import urlencode, urlparse
 from uuid import uuid4
 
 import frappe
@@ -17,6 +18,8 @@ from frappe_sso_guard.guard import service_accounts
 SERVICE_ISSUER = "https://keycloak.example.org/realms/service-account-test"
 SERVICE_AUDIENCE = "frappe-api"
 WHOAMI = "/api/method/frappe.auth.get_logged_user"
+# Where a test sends a call meant for another instance; through_this_site serves it here.
+PEER_URL = "https://peer.example.org"
 
 
 def remove_traces_of_deleted(doctype: str, names: tuple[str, ...]) -> None:
@@ -70,6 +73,7 @@ class ServiceAccountSite:
 		# nosemgrep: frappe-semgrep-rules.rules.security.frappe-setuser -- reviewed: the test's own records are made as Administrator, the requests run as the mapped user.
 		frappe.set_user("Administrator")
 		self.subject = str(uuid4())
+		self.calls = 0
 		self.client_id = f"service-{self.subject}"
 		self.email = f"{self.client_id}@example.org"
 		self.client = get_test_client(use_cookies=False)
@@ -179,3 +183,18 @@ class ServiceAccountSite:
 			kwargs={"headers": {"Authorization": f"{scheme} {token}"}, "buffered": True},
 			site=frappe.local.site,
 		)
+
+	def through_this_site(
+		self, method, url, params=None, json=None, data=None, headers=None, timeout=None, **kwargs
+	):
+		"""Stands in for requests.request: sends a call meant for another instance to this site instead."""
+		self.calls += 1
+		parts = urlparse(url)
+		query = "&".join(part for part in (parts.query, urlencode(params or {}, doseq=True)) if part)
+		reply = make_request(
+			target=getattr(self.client, method.lower()),
+			args=(f"{parts.path}?{query}" if query else parts.path,),
+			kwargs={"headers": headers, "json": json, "data": data, "buffered": True},
+			site=frappe.local.site,
+		)
+		return SimpleNamespace(status_code=reply.status_code, json=lambda: reply.json)

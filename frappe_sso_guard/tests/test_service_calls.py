@@ -3,14 +3,11 @@
 
 import time
 import traceback
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
-from urllib.parse import urlparse
 
 import frappe
 import requests
 from frappe.tests import IntegrationTestCase
-from frappe.tests.test_api import make_request
 
 from frappe_sso_guard.services import service_calls
 from frappe_sso_guard.services.idp import SSONotConfiguredError, TokenRequestError
@@ -19,12 +16,17 @@ from frappe_sso_guard.services.service_calls import (
 	call_instance,
 	get_service_token,
 )
-from frappe_sso_guard.tests.utils import SERVICE_AUDIENCE, SERVICE_ISSUER, WHOAMI, ServiceAccountSite
+from frappe_sso_guard.tests.utils import (
+	PEER_URL,
+	SERVICE_AUDIENCE,
+	SERVICE_ISSUER,
+	WHOAMI,
+	ServiceAccountSite,
+)
 
 TOKEN_ENDPOINT = SERVICE_ISSUER + "/protocol/openid-connect/token"
 CLIENT_ID = "calling-instance"
 CLIENT_SECRET = "synthetic-test-secret-value"
-PEER_URL = "https://peer.example.org"
 
 
 def _reply(status_code: int, body=None) -> MagicMock:
@@ -262,22 +264,7 @@ class TestServiceCallsThroughThisSite(ServiceAccountSite, CallingInstance, Integ
 		super().setUp()
 		self.issuer = SigningIdentityProvider(self)
 		self.set_up_caller(self.issuer)
-		self.enterContext(
-			patch.object(service_calls.requests, "request", side_effect=self._through_this_site)
-		)
-		self.calls = 0
-
-	def _through_this_site(self, method, url, headers=None, timeout=None, **kwargs):
-		self.calls += 1
-		parts = urlparse(url)
-		path = f"{parts.path}?{parts.query}" if parts.query else parts.path
-		reply = make_request(
-			target=getattr(self.client, method.lower()),
-			args=(path,),
-			kwargs={"headers": headers, "buffered": True},
-			site=frappe.local.site,
-		)
-		return SimpleNamespace(status_code=reply.status_code, json=lambda: reply.json)
+		self.enterContext(patch.object(service_calls.requests, "request", side_effect=self.through_this_site))
 
 	def test_the_called_side_sees_the_mapped_user(self):
 		reply = call_instance("GET", PEER_URL + WHOAMI, SERVICE_AUDIENCE)
