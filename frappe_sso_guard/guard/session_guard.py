@@ -78,6 +78,16 @@ def log_logout(login_manager):
 	log_audit_event(event_type="Logout", status="Success", user=user)
 
 
+def _refuse(event_type: str, user: str, details: dict, subject: str, message: str, refusal: str) -> None:
+	"""Logs and reports a refusal, keeps that record, then refuses the request."""
+	log_audit_event(event_type=event_type, status="Refused", user=user, details=details)
+	notify_administrators(subject, message)
+	if not frappe.in_test:
+		# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- reviewed: the refusal below rolls the request back, which would lose the record of it.
+		frappe.db.commit()
+	frappe.throw(refusal, exc=frappe.PermissionError)
+
+
 def enforce_session_guard(login_manager):
 	"""Minimal session guard:
 
@@ -140,23 +150,15 @@ def enforce_session_guard(login_manager):
 		)
 		return
 
-	log_audit_event(
+	_refuse(
 		event_type="Session Refused",
-		status="Refused",
 		user=user,
 		details={"reason": "A web session the identity provider did not open"},
-	)
-	notify_administrators(
-		_("Single sign-on refused for {0}").format(user),
-		_("{0} tried to open a session without the identity provider.").format(user),
-	)
-	if not frappe.in_test:
-		# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- reviewed: the refusal below rolls the request back, which would lose the record of it.
-		frappe.db.commit()
-
-	frappe.throw(
-		_("Single Sign-On is strictly enforced on this site. Please sign in through the identity provider."),
-		exc=frappe.PermissionError,
+		subject=_("Single sign-on refused for {0}").format(user),
+		message=_("{0} tried to open a session without the identity provider.").format(user),
+		refusal=_(
+			"Single Sign-On is strictly enforced on this site. Please sign in through the identity provider."
+		),
 	)
 
 
@@ -196,21 +198,13 @@ def impersonate(user: str, reason: str):
 		)
 		return
 
-	log_audit_event(
+	_refuse(
 		event_type="Impersonation Refused",
-		status="Refused",
 		user=impersonator,
 		details={"impersonated_user": user, "reason": reason},
-	)
-	notify_administrators(
-		_("Single sign-on: impersonation refused for {0}").format(impersonator),
-		_("{0} tried to impersonate {1}.").format(impersonator, user),
-	)
-	if not frappe.in_test:
-		# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- reviewed: the refusal below rolls the request back, which would lose the record of it.
-		frappe.db.commit()
-
-	frappe.throw(
-		_("Impersonation is not allowed on this site: every session is opened by the identity provider."),
-		exc=frappe.PermissionError,
+		subject=_("Single sign-on: impersonation refused for {0}").format(impersonator),
+		message=_("{0} tried to impersonate {1}.").format(impersonator, user),
+		refusal=_(
+			"Impersonation is not allowed on this site: every session is opened by the identity provider."
+		),
 	)
