@@ -27,6 +27,7 @@ Add the following keys to your site's `site_config.json`:
 - **`sso_session_max_hours_limit`**: The longest session the site allows, 12 hours when absent. See [Session Lifetime](#3-session-lifetime).
 - **`sso_mfa_values`**, **`sso_mfa_claim`**: The multi-factor authentication a token must show. See [Multi-Factor Authentication](#7-multi-factor-authentication).
 - **`sso_directory_client_id`**, **`sso_directory_client_secret`**: The read-only credential for [Reconciliation](#8-reconciliation) and the [API key](#9-api-keys) check.
+- **`sso_user_token_clients`**: The clients, by client ID, whose tokens issued for a person this site accepts as that person, on calls from another instance. Empty when absent. See [Calls as a person](#calls-as-a-person).
 
 These are in the site config, not in SSO Identity Settings, because a System Manager can edit the page and these limit what a System Manager can do.
 
@@ -302,10 +303,12 @@ The keys of an event:
 
 If the logger fails, for example on a log file it cannot open, the sign-in goes on and the Error Log shows the failure.
 
-Three events go to the logger only, never to the table:
+Five events go to the logger only, never to the table:
 
 - **Service Token Accepted**: each API call made with a service token. It gives the client and the path.
-- **Service Token Refused**: a token that names the site's issuer but fails a check. It gives the reason, such as `InvalidAudienceError` for a token issued to another site, and never the token.
+- **Service Token Refused**: a token that names the site's issuer but fails a check. It gives the reason, such as `InvalidAudienceError` for a token issued to another site, the client, the subject and the mapped user once they are known, and never the token.
+- **User Token Accepted**: each API call another instance makes as a person. It gives the person's account, their identifier, the client and the path.
+- **User Token Refused**: a token from a client in `sso_user_token_clients`, other than its service's, that fails a check after its signature, such as a person with no account bound here. It gives the reason, the client, and the person's identifier and account once they are known.
 - **Session Refused**, when nobody has authenticated, such as a forged callback.
 
 A person's own logout is `Logout`. An expired session, or one that an administrator clears, writes no event.
@@ -365,7 +368,7 @@ The mapping uses the signed issuer, client ID and subject. Email is optional. Di
 3. In the site's configuration, set `sso_service_token_audience` to the receiving application's **Application (client) ID**, which v2.0 tokens carry in `aud`. Set **Identity Provider Type** to Entra ID in SSO Identity Settings.
 4. Map each calling application in **SSO Service Account**: its Application (client) ID as the Client ID, and the `sub` of one of its tokens as the subject.
 
-Entra ID marks no access token with a type, so the app tells a token issued to an application from one issued for a person by its claims: it refuses a token with `scp`, the delegated scopes, or with an `idtyp` other than `app` where the registration emits that optional claim. Entra ID is tested against a mock only.
+Entra ID marks no access token with a type, so the app tells a token issued to an application from one issued for a person by its claims: it refuses a token with `scp`, the delegated scopes, or with an `idtyp` other than `app` where the registration emits that optional claim. Such a token is a person's, accepted only from a client named in `sso_user_token_clients`: see [Calls as a person](#calls-as-a-person). Entra ID is tested against a mock only.
 
 ### Calling another instance
 
@@ -389,3 +392,21 @@ reply = call_instance("GET", "https://other.example.org/api/method/frappe.auth.g
 - The token is kept for the site until 60 seconds before it expires. If the other instance answers 401, the token is replaced and the request sent once more, so a body must be data or JSON, not a stream.
 - A rotated secret is read from the site configuration at the next token request, once Frappe has reloaded it. A token already held stays valid until it expires.
 - The call carries the calling instance's own identity only. Calls made for a user, idempotency, queueing and what to do while the other instance is down are left to the callers.
+
+### Calls as a person
+
+A call can also run on the other instance as the person using this one, with that person's rights there. The calling instance sends a token the identity provider issued for the person to one of its clients, and the called instance accepts it as the account the person's own sign-in there bound to them. Nobody is created by such a call: a person with no account bound on the called instance is refused.
+
+**On the called instance**, name the calling instance's client in the site config, as a list:
+
+```bash
+bench --site <site> set-config sso_user_token_clients '["<client id>"]' --parse
+```
+
+It is in the site config because a client named there acts as anyone it holds a token for. The token is checked as a service token is: signature, the pinned issuer, `sso_service_token_audience` as its audience, and expiry. Then:
+
+- **Keycloak**: the account bound to its `sub`. A client may send both its service's token and people's: a token whose client and subject an **SSO Service Account** maps is the service's, and is refused while that mapping is disabled.
+- **Entra ID**: a v2.0 token issued for a person, with `scp` and an `idtyp`, where present, of `user`; the account bound to its `oid` and `tid`.
+- As for a service account, the account must be enabled, hold no administrative role, and be neither a standard user nor the break-glass account. Its IP restriction applies, to the calling instance's address, and so do its permissions.
+- An identifier bound to more than one account is refused, as it is at sign-in.
+- Each call is logged as `User Token Accepted`; a refusal after the signature as `User Token Refused`.
