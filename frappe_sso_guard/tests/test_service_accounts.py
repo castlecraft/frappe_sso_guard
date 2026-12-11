@@ -11,7 +11,7 @@ from frappe.core.doctype.user.user import generate_keys
 from frappe.tests import IntegrationTestCase
 
 from frappe_sso_guard.services.audit import get_audit_logger
-from frappe_sso_guard.tests.utils import SERVICE_ISSUER, ServiceAccountSite
+from frappe_sso_guard.tests.utils import SERVICE_ISSUER, ServiceAccountSite, refusal_reasons
 
 
 class TestServiceAccounts(ServiceAccountSite, IntegrationTestCase):
@@ -99,12 +99,24 @@ class TestServiceAccounts(ServiceAccountSite, IntegrationTestCase):
 		self.user.save()
 		# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- reviewed: the request runs on its own thread and connection, which see committed changes only.
 		frappe.db.commit()
-		self.assertEqual(self.get(token).status_code, 401)
+		# Frappe checks the IP restriction again after the auth hooks: the reason shows that the guard
+		# refused first.
+		with self.assertLogs(get_audit_logger(), "WARNING") as logs:
+			self.assertEqual(self.get(token).status_code, 401)
+		self.assertEqual(
+			refusal_reasons(logs, "Service Token Refused"),
+			["The mapped user may not sign in from this IP address"],
+		)
 		self.user.restrict_ip = ""
 		self.user.add_roles("System Manager")
 		# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- reviewed: the request runs on its own thread and connection, which see committed changes only.
 		frappe.db.commit()
-		self.assertEqual(self.get(token).status_code, 401)
+		with self.assertLogs(get_audit_logger(), "WARNING") as logs:
+			self.assertEqual(self.get(token).status_code, 401)
+		self.assertEqual(
+			refusal_reasons(logs, "Service Token Refused"),
+			["The mapped user cannot sign in with a service token"],
+		)
 
 	# Keycloak marks an access token with typ; Entra ID does not, and each is held to its own marks
 
