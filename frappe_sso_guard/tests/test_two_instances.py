@@ -17,7 +17,7 @@ from frappe_sso_guard import commands
 from frappe_sso_guard.services import service_calls
 from frappe_sso_guard.services.idp import CLOCK_SKEW_SECONDS
 from frappe_sso_guard.services.service_calls import call_instance, get_service_token
-from frappe_sso_guard.tests.utils import WHOAMI, delete_user, remove_traces_of_deleted_users
+from frappe_sso_guard.tests.utils import WHOAMI, delete_user, remove_traces_of_deleted
 
 KEYCLOAK_URL = os.environ.get("KEYCLOAK_URL", commands.KEYCLOAK_DEFAULT_URL).rstrip("/")
 PEER_SITE = os.environ.get("SSO_PEER_SITE")
@@ -89,14 +89,15 @@ def _map_caller_on_peer(subject: str) -> None:
 
 
 def _remove_caller_from_peer() -> None:
-	for mapping in frappe.get_all("SSO Service Account", filters={"client_id": CALLER}, pluck="name"):
+	mappings = tuple(frappe.get_all("SSO Service Account", filters={"client_id": CALLER}, pluck="name"))
+	for mapping in mappings:
 		frappe.delete_doc("SSO Service Account", mapping, delete_permanently=True)
+	remove_traces_of_deleted("SSO Service Account", mappings)
 	frappe.db.delete("SSO Identity Assignment Log", {"user": PEER_USER})
 	# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- reviewed: removes what the test committed on the peer, before the user, whose deletion may be retried.
 	frappe.db.commit()
 	if frappe.db.exists("User", PEER_USER):
 		delete_user(PEER_USER)
-	remove_traces_of_deleted_users((PEER_USER,))
 
 
 class KeycloakRealm:
