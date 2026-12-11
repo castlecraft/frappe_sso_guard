@@ -12,7 +12,11 @@ from frappe.utils.password import update_password
 
 from frappe_sso_guard.guard import login_page, session_guard
 from frappe_sso_guard.guard.login_page import LOGOUT_COOKIE
-from frappe_sso_guard.tests.utils import remove_traces_of_deleted, remove_traces_of_deleted_users
+from frappe_sso_guard.tests.utils import (
+	remove_traces_of_deleted,
+	remove_traces_of_deleted_users,
+	retry_on_conflict,
+)
 
 PROVIDER_KEY = "test_sso_login_page"
 ISSUER = "https://idp.example.org/realms/test"
@@ -39,8 +43,10 @@ class TestLoginPage(IntegrationTestCase):
 			field: frappe.db.get_single_value("SSO Identity Settings", field)
 			for field in ("social_login_key", "enable_single_logout")
 		}
-		self._cleanup()
-		self.addCleanup(self._cleanup)
+		# A cleanup the database refuses halfway would leave the settings as a test set them, and the next
+		# test would save them as the developer's own.
+		retry_on_conflict(self._cleanup)
+		self.addCleanup(retry_on_conflict, self._cleanup)
 		frappe.get_doc(
 			{
 				"doctype": "Social Login Key",
