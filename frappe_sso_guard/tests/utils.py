@@ -1,6 +1,7 @@
 # Copyright (c) 2026, International Committee of the Red Cross and contributors
 # For license information, please see license.txt
 
+import json
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -20,6 +21,12 @@ SERVICE_AUDIENCE = "frappe-api"
 WHOAMI = "/api/method/frappe.auth.get_logged_user"
 # Where a test sends a call meant for another instance; through_this_site serves it here.
 PEER_URL = "https://peer.example.org"
+
+
+def refusal_reasons(logs, event_type: str) -> list[str]:
+	"""The reasons of the refusals of this type that assertLogs caught on the audit logger."""
+	events = (json.loads(record.getMessage()) for record in logs.records)
+	return [event["details"]["reason"] for event in events if event["event_type"] == event_type]
 
 
 def remove_traces_of_deleted(doctype: str, names: tuple[str, ...]) -> None:
