@@ -6,7 +6,7 @@ import requests
 from frappe import _
 
 from frappe_sso_guard.guard.api_key_guard import API_KEY_ALLOWED_FIELD
-from frappe_sso_guard.guard.session_guard import ADMIN_ROLES
+from frappe_sso_guard.guard.session_guard import get_admin_roles
 from frappe_sso_guard.services.audit import log_audit_event, notify_administrators
 from frappe_sso_guard.services.directory import (
 	ACCOUNT_DISABLED,
@@ -51,7 +51,7 @@ def _get_issues(holder: frappe._dict) -> list[str]:
 		issues.append("User holds an API key without being flagged for one")
 	if not holder.restrict_ip:
 		issues.append("User holds an API key without Restrict IP")
-	if set(frappe.get_roles(holder.name)) & set(ADMIN_ROLES):
+	if set(frappe.get_roles(holder.name)) & get_admin_roles():
 		issues.append("User holds an API key and an administrative role")
 	return issues
 

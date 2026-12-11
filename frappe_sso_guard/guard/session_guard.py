@@ -10,7 +10,13 @@ from frappe.utils import cint
 from frappe_sso_guard.services.audit import log_audit_event, notify_administrators
 from frappe_sso_guard.services.idp import get_provider_key
 
-ADMIN_ROLES = ("Administrator", "System Manager", "UCM Administrator", "UCM Data Manager")
+ADMIN_ROLES = ("Administrator", "System Manager")
+# An app names its own administrative roles here, which the guard then holds as it holds ADMIN_ROLES.
+ADMIN_ROLES_HOOK = "sso_admin_roles"
+
+
+def get_admin_roles() -> set[str]:
+	return set(ADMIN_ROLES) | set(frappe.get_hooks(ADMIN_ROLES_HOOK))
 
 
 def is_sso_configured() -> bool:
@@ -51,7 +57,7 @@ def is_impersonation_allowed() -> bool:
 
 
 def holds_admin_role(user: str) -> bool:
-	return bool(set(frappe.get_roles(user)) & set(ADMIN_ROLES))
+	return bool(set(frappe.get_roles(user)) & get_admin_roles())
 
 
 def is_bound_to_identity_provider(user: str) -> bool:
