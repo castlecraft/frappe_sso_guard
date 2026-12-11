@@ -81,7 +81,7 @@ For a local run, set `KEYCLOAK_PASSWORD` and point `KEYCLOAK_URL` at the test se
 
 ### Two instances
 
-[`frappe_sso_guard/tests/test_two_instances.py`](../frappe_sso_guard/tests/test_two_instances.py) has one site call another over HTTP with a real Keycloak token: the called site sees the mapped user, a token for another audience is refused, and an expired one is refused and replaced. It creates and deletes its own realm, `frappe-sso-guard-peer`, and takes about a minute and a half, as an expired token is refused only once the 60 seconds allowed for clock skew have passed.
+[`frappe_sso_guard/tests/test_two_instances.py`](../frappe_sso_guard/tests/test_two_instances.py) has one site call another over HTTP with a real Keycloak token: the called site sees the mapped user, a token for another audience is refused, and an expired one is refused and replaced. It then calls as a person through a Connected App: the called site sees the person's own account, a person with no account bound there is refused, a token issued for someone else is not sent, and an expired token is refreshed. It creates and deletes its own realm, `frappe-sso-guard-peer`, and takes about a minute and a half, as an expired token is refused only once the 60 seconds allowed for clock skew have passed.
 
 The called site has its own database and its own server. In the dev container, where both sites reach Keycloak at `keycloak:8080`, so no forwarder is needed:
 
@@ -89,6 +89,8 @@ The called site has its own database and its own server. In the dev container, w
 bash development/create-site.sh peer.localhost
 bench --site peer.localhost set-config sso_issuer http://keycloak:8080/realms/frappe-sso-guard-peer
 bench --site peer.localhost set-config sso_service_token_audience frappe-peer-instance
+bench --site peer.localhost set-config sso_provider_key frappe-sso-guard-peer
+bench --site peer.localhost set-config sso_user_token_clients '["frappe-calling-instance-people"]' --parse
 bench --site peer.localhost serve --port 8001 --noreload &
 
 KEYCLOAK_URL=http://keycloak:8080 KEYCLOAK_PASSWORD="<Keycloak's admin password>" \
@@ -96,7 +98,7 @@ SSO_PEER_SITE=peer.localhost SSO_PEER_URL=http://127.0.0.1:8001 \
 bench --site dev.localhost run-tests --app frappe_sso_guard --module frappe_sso_guard.tests.test_two_instances
 ```
 
-Without `SSO_PEER_SITE` and `SSO_PEER_URL` the class skips. The pull-request job runs it the same way, with a second site served on port 8001.
+Without `SSO_PEER_SITE` and `SSO_PEER_URL` the class skips; without the peer's `sso_provider_key` and `sso_user_token_clients`, the calls made as a person skip. The pull-request job runs it the same way, with a second site served on port 8001.
 
 ## 5. Without a container
 

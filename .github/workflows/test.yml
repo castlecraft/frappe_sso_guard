@@ -130,6 +130,8 @@ jobs:
           bench --site peer-site.localhost install-app frappe_sso_guard
           bench --site peer-site.localhost set-config sso_issuer "$KEYCLOAK_URL/realms/frappe-sso-guard-peer"
           bench --site peer-site.localhost set-config sso_service_token_audience frappe-peer-instance
+          bench --site peer-site.localhost set-config sso_provider_key frappe-sso-guard-peer
+          bench --site peer-site.localhost set-config sso_user_token_clients '["frappe-calling-instance-people"]' --parse
           nohup bench --site peer-site.localhost serve --port 8001 --noreload > ~/peer-site.log 2>&1 &
           curl --fail --silent --show-error --output /dev/null \
             --retry 30 --retry-all-errors --retry-delay 2 --max-time 5 \

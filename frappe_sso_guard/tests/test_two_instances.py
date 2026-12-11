@@ -12,12 +12,19 @@ import frappe
 import jwt
 import requests
 from frappe.tests import IntegrationTestCase
+from frappe.utils import get_url
 
 from frappe_sso_guard import commands
+from frappe_sso_guard.guard.service_accounts import get_user_token_clients
 from frappe_sso_guard.services import service_calls
-from frappe_sso_guard.services.idp import CLOCK_SKEW_SECONDS
-from frappe_sso_guard.services.service_calls import call_instance, get_service_token
-from frappe_sso_guard.tests.utils import WHOAMI, delete_user, remove_traces_of_deleted
+from frappe_sso_guard.services.idp import CLOCK_SKEW_SECONDS, get_provider_key
+from frappe_sso_guard.services.service_calls import (
+	UserNotConnectedError,
+	call_instance,
+	call_instance_as_user,
+	get_service_token,
+)
+from frappe_sso_guard.tests.utils import WHOAMI, delete_user, remove_connected_app, remove_traces_of_deleted
 
 KEYCLOAK_URL = os.environ.get("KEYCLOAK_URL", commands.KEYCLOAK_DEFAULT_URL).rstrip("/")
 PEER_SITE = os.environ.get("SSO_PEER_SITE")
@@ -28,6 +35,18 @@ PEER_AUDIENCE = "frappe-peer-instance"
 OTHER_AUDIENCE = "frappe-other-instance"
 CALLER = "frappe-calling-instance"
 PEER_USER = "test.peer.caller@example.org"
+# The client that signs people in for the calling instance's Connected App, and the peer's binding of them.
+PEOPLE_CALLER = "frappe-calling-instance-people"
+PEER_PROVIDER = "frappe-sso-guard-peer"
+# This instance binds the people under a key of its own: where the peer is this very site, the stranger is
+# then bound here and not there.
+CALLER_PROVIDER = "frappe-sso-guard-caller"
+PERSON = "peer.person"
+STRANGER = "peer.stranger"
+
+
+def _email(username: str) -> str:
+	return f"test.{username}@example.org"
 
 
 def _on_peer(function, *args):
@@ -58,12 +77,42 @@ def _on_peer(function, *args):
 	return outcome.get("value")
 
 
-def _read_peer_config() -> tuple[str | None, str | None, str | None]:
+def _read_peer_config() -> tuple[str | None, str | None, str | None, str | None, list[str]]:
 	return (
 		frappe.conf.get("sso_issuer"),
 		frappe.conf.get("sso_service_token_audience"),
 		frappe.db.get_single_value("SSO Identity Settings", "idp_type", cache=False),
+		get_provider_key(),
+		get_user_token_clients(),
 	)
+
+
+def _make_user(email: str, social_logins: list[dict] | None = None) -> None:
+	frappe.get_doc(
+		{
+			"doctype": "User",
+			"email": email,
+			"first_name": "Peer person",
+			"user_type": "Website User",
+			"send_welcome_email": 0,
+			"social_logins": social_logins or [],
+		}
+	).insert()
+
+
+def _bind_person_on_peer(subject: str) -> None:
+	"""The person's account on the peer, as their own sign-in there would have bound it."""
+	_remove_people()
+	_make_user(_email(PERSON), [{"provider": PEER_PROVIDER, "userid": subject}])
+
+
+def _remove_people() -> None:
+	people = tuple(_email(username) for username in (PERSON, STRANGER))
+	frappe.db.delete("SSO Identity Assignment Log", {"user": ("in", people)})
+	# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- reviewed: removes what the test committed, before the users, whose deletion may be retried.
+	frappe.db.commit()
+	for person in people:
+		delete_user(person)
 
 
 def _map_caller_on_peer(subject: str) -> None:
@@ -122,7 +171,10 @@ class KeycloakRealm:
 		"""Returns the calling client's secret and its service account's subject."""
 		self.delete()
 		self._call("POST", json={"realm": REALM, "enabled": True})
-		scopes = [self._create_audience_scope(audience) for audience in (PEER_AUDIENCE, OTHER_AUDIENCE)]
+		self.scopes = {
+			audience: self._create_audience_scope(audience) for audience in (PEER_AUDIENCE, OTHER_AUDIENCE)
+		}
+		scopes = list(self.scopes.values())
 		secret = frappe.generate_hash(length=32)
 		created = self._call(
 			"POST",
@@ -167,11 +219,69 @@ class KeycloakRealm:
 		)
 		return created.headers["Location"].rsplit("/", 1)[1]
 
-	def set_token_lifespan(self, seconds: int | None) -> None:
-		client = self._call("GET", f"/{REALM}/clients/{self.client_uuid}").json()
+	def create_people(self, site_url: str) -> None:
+		"""The client that signs people in for the calling instance's Connected App, and two people."""
+		self.people_secret = frappe.generate_hash(length=32)
+		created = self._call(
+			"POST",
+			f"/{REALM}/clients",
+			json={
+				"clientId": PEOPLE_CALLER,
+				"secret": self.people_secret,
+				"publicClient": False,
+				"standardFlowEnabled": True,
+				"redirectUris": [f"{site_url}/*"],
+				# The test takes a person's token by password, which only this test realm allows.
+				"directAccessGrantsEnabled": True,
+				"fullScopeAllowed": False,
+			},
+		)
+		self.people_client_uuid = created.headers["Location"].rsplit("/", 1)[1]
+		scope = self.scopes[PEER_AUDIENCE]
+		self._call("PUT", f"/{REALM}/clients/{self.people_client_uuid}/optional-client-scopes/{scope}")
+		self.passwords, self.subjects = {}, {}
+		for username in (PERSON, STRANGER):
+			self.passwords[username] = frappe.generate_hash(length=24)
+			created = self._call(
+				"POST",
+				f"/{REALM}/users",
+				json={
+					"username": username,
+					"email": _email(username),
+					"emailVerified": True,
+					"enabled": True,
+					"firstName": "Peer",
+					"lastName": "Person",
+					"credentials": [
+						{"type": "password", "value": self.passwords[username], "temporary": False}
+					],
+				},
+			)
+			self.subjects[username] = created.headers["Location"].rsplit("/", 1)[1]
+
+	def person_token(self, username: str) -> dict:
+		"""What the Connected App's sign-in gets for the person: here by password, there in their browser."""
+		response = requests.post(
+			f"{ISSUER}/protocol/openid-connect/token",
+			data={
+				"grant_type": "password",
+				"client_id": PEOPLE_CALLER,
+				"client_secret": self.people_secret,
+				"username": username,
+				"password": self.passwords[username],
+				"scope": f"openid {PEER_AUDIENCE}",
+			},
+			timeout=commands.KEYCLOAK_TIMEOUT_SECONDS,
+		)
+		response.raise_for_status()
+		return response.json()
+
+	def set_token_lifespan(self, seconds: int | None, client_uuid: str | None = None) -> None:
+		client_uuid = client_uuid or self.client_uuid
+		client = self._call("GET", f"/{REALM}/clients/{client_uuid}").json()
 		# Keycloak keeps an attribute an update leaves out; an empty one goes back to the realm's lifespan.
 		client.setdefault("attributes", {})["access.token.lifespan"] = str(seconds or "")
-		self._call("PUT", f"/{REALM}/clients/{self.client_uuid}", json=client)
+		self._call("PUT", f"/{REALM}/clients/{client_uuid}", json=client)
 
 	def delete(self) -> None:
 		try:
@@ -186,7 +296,9 @@ class TestTwoInstances(IntegrationTestCase):
 
 	Runs when KEYCLOAK_PASSWORD, SSO_PEER_SITE and SSO_PEER_URL are set. The peer is another site on
 	this bench, served at SSO_PEER_URL, whose site config pins this realm's issuer as sso_issuer and
-	sso_service_token_audience as PEER_AUDIENCE. CI sets it up in test.yml.
+	sso_service_token_audience as PEER_AUDIENCE. The calls made as a person also need sso_provider_key
+	PEER_PROVIDER and PEOPLE_CALLER in sso_user_token_clients there, and skip without them. CI sets
+	it all up in test.yml.
 	"""
 
 	@classmethod
@@ -198,23 +310,60 @@ class TestTwoInstances(IntegrationTestCase):
 		requests.get(f"{KEYCLOAK_URL}/realms/master", timeout=5).raise_for_status()
 		requests.get(f"{PEER_URL}/api/method/ping", timeout=10).raise_for_status()
 
-		issuer, audience, idp_type = _on_peer(_read_peer_config)
+		issuer, audience, idp_type, provider, people_callers = _on_peer(_read_peer_config)
 		if (issuer, audience) != (ISSUER, PEER_AUDIENCE) or (idp_type or "Keycloak") != "Keycloak":
 			raise AssertionError(
-				f"{PEER_SITE} must pin sso_issuer {ISSUER} and sso_service_token_audience {PEER_AUDIENCE}, "
-				f"with Keycloak as its identity provider; it has {issuer}, {audience} and {idp_type}"
+				f"{PEER_SITE} must pin sso_issuer {ISSUER} and sso_service_token_audience {PEER_AUDIENCE} "
+				f"and have Keycloak as its identity provider; it has {issuer}, {audience} and {idp_type}"
 			)
+		cls.people = provider == PEER_PROVIDER and PEOPLE_CALLER in people_callers
 
+		# Registered as each thing is made, so that a failure part way removes what was made before it.
 		cls.realm = KeycloakRealm(cls.admin_password)
+		cls.addClassCleanup(cls.realm.delete)
 		cls.secret, cls.subject = cls.realm.create()
+		cls.addClassCleanup(_on_peer, _remove_caller_from_peer)
 		_on_peer(_map_caller_on_peer, cls.subject)
+		if cls.people:
+			cls.realm.create_people(get_url())
+			cls.addClassCleanup(_on_peer, _remove_people)
+			_on_peer(_bind_person_on_peer, cls.realm.subjects[PERSON])
+			cls._set_up_connected_app()
 
 	@classmethod
-	def tearDownClass(cls):
-		if getattr(cls, "realm", None):
-			_on_peer(_remove_caller_from_peer)
-			cls.realm.delete()
-		super().tearDownClass()
+	def _set_up_connected_app(cls):
+		"""This instance's Connected App for the peer, and the two people's accounts here, bound as their
+		sign-in here would."""
+		cls.addClassCleanup(_remove_people)
+		# The site's own Social Login Key, where it has one, comes before sso_provider_key.
+		provider = frappe.db.get_single_value("SSO Identity Settings", "social_login_key") or CALLER_PROVIDER
+		for username in (PERSON, STRANGER):
+			binding = {"provider": provider, "userid": cls.realm.subjects[username]}
+			# On a bench where the peer is this very site, the person's account is there already.
+			if frappe.db.exists("User", _email(username)):
+				user = frappe.get_doc("User", _email(username))
+				user.append("social_logins", binding)
+				user.save()
+			else:
+				_make_user(_email(username), [binding])
+		cls.connected_app = (
+			frappe.get_doc(
+				{
+					"doctype": "Connected App",
+					"provider_name": "Peer instance",
+					"client_id": PEOPLE_CALLER,
+					"client_secret": cls.realm.people_secret,
+					"authorization_uri": f"{ISSUER}/protocol/openid-connect/auth",
+					"token_uri": f"{ISSUER}/protocol/openid-connect/token",
+					"scopes": [{"scope": "openid"}, {"scope": PEER_AUDIENCE}],
+				}
+			)
+			.insert()
+			.name
+		)
+		# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- reviewed: Frappe commits Token Cache itself, so what it refers to is committed too; removed in the class cleanup.
+		frappe.db.commit()
+		cls.addClassCleanup(remove_connected_app, cls.connected_app)
 
 	def setUp(self):
 		self.enterContext(
@@ -224,6 +373,7 @@ class TestTwoInstances(IntegrationTestCase):
 					"sso_issuer": ISSUER,
 					"sso_service_client_id": CALLER,
 					"sso_service_client_secret": self.secret,
+					"sso_provider_key": CALLER_PROVIDER,
 				},
 			)
 		)
@@ -272,3 +422,63 @@ class TestTwoInstances(IntegrationTestCase):
 		reply = call_instance("GET", PEER_URL + WHOAMI, PEER_AUDIENCE)
 		self.assertEqual(reply.status_code, 200, reply.text[:500])
 		self.assertEqual(reply.json()["message"], PEER_USER)
+
+	# Calls as a person
+
+	def _require_people(self):
+		if not self.people:
+			self.skipTest(
+				f"{PEER_SITE} has no sso_provider_key {PEER_PROVIDER} "
+				f"or no {PEOPLE_CALLER} in sso_user_token_clients"
+			)
+
+	def _connect(self, username: str, user: str | None = None) -> str:
+		"""Leaves in Token Cache what the person's connecting to the Connected App would, for their own
+		account unless another is given; returns the token."""
+		self._require_people()
+		user = user or _email(username)
+		token = self.realm.person_token(username)
+		# As Frappe's callback does: the Token Cache a person had is filled anew.
+		app = frappe.get_doc("Connected App", self.connected_app)
+		token_cache = app.get_token_cache(user) or frappe.new_doc("Token Cache")
+		token_cache.connected_app = self.connected_app
+		token_cache.user = user
+		# Frappe commits it.
+		token_cache.update_data(token)
+		return token["access_token"]
+
+	def _call_as(self, username: str) -> requests.Response:
+		return call_instance_as_user("GET", PEER_URL + WHOAMI, self.connected_app, user=_email(username))
+
+	def test_a_person_calls_another_instance_as_themselves(self):
+		token = self._connect(PERSON)
+		reply = self._call_as(PERSON)
+		self.assertEqual(reply.status_code, 200, reply.text[:500])
+		self.assertEqual(reply.json()["message"], _email(PERSON))
+		claims = jwt.decode(token, options={"verify_signature": False})
+		self.assertIn(PEER_AUDIENCE, claims["aud"])
+		self.assertEqual((claims["azp"], claims["sub"]), (PEOPLE_CALLER, self.realm.subjects[PERSON]))
+
+	def test_a_person_with_no_account_bound_on_the_other_instance_is_refused(self):
+		self._connect(STRANGER)
+		self.assertEqual(self._call_as(STRANGER).status_code, 401)
+
+	def test_a_token_issued_for_another_person_is_not_sent(self):
+		# The stranger connected while the person was signed in to Keycloak in the same browser.
+		self._connect(PERSON, user=_email(STRANGER))
+		with self.assertRaisesRegex(UserNotConnectedError, "issued for someone else"):
+			self._call_as(STRANGER)
+
+	def test_an_expired_token_is_refreshed_by_the_connected_app(self):
+		self._require_people()
+		self.realm.set_token_lifespan(2, self.realm.people_client_uuid)
+		self.addCleanup(self.realm.set_token_lifespan, None, self.realm.people_client_uuid)
+		first = self._connect(PERSON)
+		# Frappe refreshes once the time left, truncated to whole seconds, is below zero. The peer would still
+		# take the old token within its clock skew, so the test checks that the token was replaced.
+		time.sleep(4)
+		reply = self._call_as(PERSON)
+		self.assertEqual(reply.status_code, 200, reply.text[:500])
+		self.assertEqual(reply.json()["message"], _email(PERSON))
+		token_cache = frappe.get_doc("Token Cache", f"{self.connected_app}-{_email(PERSON)}")
+		self.assertNotEqual(token_cache.get_password("access_token"), first)
