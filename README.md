@@ -16,7 +16,7 @@ Read the [illustrated user guide](#user-guide) below, or download the [standalon
 - **Single Logout**: Logging out of Frappe also ends the identity provider's session.
 - **Reconciliation**: Disables Users the identity provider has disabled or removed, by hand or on a schedule, and stops if the answer looks wrong.
 - **API Key Controls**: Keys only for flagged Users held to the VPN, logged, and checked daily against the identity provider.
-- **Service accounts and calls between instances**: A Keycloak or Entra ID client calls the Frappe API with a client-credentials access token, as the dedicated User a System Manager maps it to, and an instance calls another with a token of its own. [Setup](docs/02-configuration-and-deployment.md#13-service-accounts-and-calls-between-instances)
+- **Service accounts and calls between instances**: A Keycloak or Entra ID client calls the Frappe API with a client-credentials access token, as the dedicated User a System Manager maps it to, and an instance calls another with a token of its own, or as the person using it, through a Frappe Connected App. [Setup](docs/02-configuration-and-deployment.md#13-service-accounts-and-calls-between-instances)
 - **Append-Only Audit**: Every event in a log nothing clears, and as a structured line for the SOC.
 
 ---
@@ -87,6 +87,7 @@ This app is still being built. Check the following before relying on it.
 - **Break-glass account**: the password form stays reachable at `/login?break-glass=1` while an account is named in `sso_break_glass_user`, though only that account can get through it.
 - **Entra ID service tokens**: only v2.0 access tokens are accepted, so the receiving application's registration must set `requestedAccessTokenVersion` to 2.
 - **Absolute session end**: it covers sessions the callback opens, and an open socket.io connection keeps receiving events after its session ends. See [Absolute Session End](docs/01-architecture-and-design.md#4-absolute-session-end).
+- **Calls as a person**: Frappe's Token Cache keeps a person's token after their session ends, a System Manager on the calling instance can read every connected person's tokens, and these calls do not check multi-factor authentication. See [Calls as a person](docs/02-configuration-and-deployment.md#calls-as-a-person).
 
 ### Not confirmed yet
 
@@ -97,7 +98,7 @@ This app is still being built. Check the following before relying on it.
 ### Testing
 
 - Keycloak: `test_keycloak.py` and `test_two_instances.py` pass against Keycloak 26.8.2 from the zip, and run against Keycloak 26.8.2 in the Full Server Tests pull-request job, with a second site for the two instances. `test_keycloak.py` also passed against the Keycloak 26.8.1 container image and 26.8.1 and 26.6.0 from the zip. In ICRC's public dev container template, on Frappe 16.35.0 with its Keycloak 26.8.1, all 200 Frappe tests pass with none skipped, as do the 117 pytest tests and a sign-in through a real browser; ICRC's own stack built from that template has not been tried. See [Local Development with Keycloak](docs/04-local-development-with-keycloak.md).
-- Entra ID: tested only against a mock, for sign-in and service tokens alike. Nothing has been tried against a real tenant.
+- Entra ID: tested only against a mock, for sign-in, service tokens and calls as a person alike. Nothing has been tried against a real tenant.
 - Secret rotation for calls between instances: the app reads the secret from the site configuration, but a vault writing it there has not been tried.
 - `setup_dex` has no tests.
 - The pytest suite does not yet cover `api/callback.py` or `services/user_matching.py`; the Frappe suite tests the callback.

@@ -373,7 +373,7 @@ reply = call_instance("GET", "https://other.example.org/api/method/frappe.auth.g
 - **Entra ID**: the app asks for `<audience>/.default`. Use the receiving application's Application (client) ID as the audience on both sides.
 - The token is kept for the site until 60 seconds before it expires. If the other instance answers 401, the token is replaced and the request sent once more, so a body must be data or JSON, not a stream.
 - A rotated secret is read from the site configuration at the next token request, once Frappe has reloaded it. A token already held stays valid until it expires.
-- The call carries the calling instance's own identity only. Calls made for a user, idempotency, queueing and what to do while the other instance is down are left to the callers.
+- Idempotency, queueing and what to do while the other instance is down are left to the callers.
 
 ### Calls as a person
 
@@ -392,3 +392,30 @@ It is in the site config because a client named there acts as anyone it holds a 
 - As for a service account, the account must be enabled, hold no administrative role, and be neither a standard user nor the break-glass account. Its IP restriction applies, to the calling instance's address, and so do its permissions.
 - An identifier bound to more than one account is refused, as it is at sign-in.
 - Each call is logged as `User Token Accepted`; a refusal after the signature as `User Token Refused`.
+
+**At the identity provider**, the calling instance needs a confidential client that signs people in by the standard flow, with the Connected App's redirect URI, `https://<calling instance>/api/method/frappe.integrations.doctype.connected_app.connected_app.callback/<Connected App name>`. Frappe's Connected App sends no PKCE, so this client must not require it: use another client than the one for sign-in.
+
+- **Keycloak**: give the client an optional client scope named after the called instance's audience, with an **Audience** mapper, as for a service call.
+- **Entra ID**: on the called instance's registration, expose a delegated scope, and grant it to the calling instance's registration, with admin consent. Ask for `offline_access` too, for a refresh token.
+
+**On the calling instance**, as a System Manager, create a **Connected App** with that client's ID and secret, the authorization and token endpoints from the issuer's discovery document, and as scopes `openid`, the audience's scope on Keycloak or the delegated scope on Entra ID, and `offline_access` on Entra ID. Each person connects once, with **Connect to** on the Connected App, while signed in to the identity provider. Frappe keeps the token in **Token Cache** and refreshes it once expired.
+
+```python
+from frappe_sso_guard.services.service_calls import UserNotConnectedError, call_instance_as_user
+
+url = "https://other.example.org/api/method/frappe.auth.get_logged_user"
+try:
+	reply = call_instance_as_user("GET", url, "<Connected App name>")
+except UserNotConnectedError:
+	...  # Ask the person to connect again.
+```
+
+- The call is made as the person signed in, or as `user=`. Nothing checks a permission there: never take `user` from a request.
+- The token is sent only if it names the identity the person's own sign-in on the calling instance bound to them, which is what the called instance checks too. A person who signs in to the calling instance without the identity provider, such as the break-glass account, cannot make these calls.
+- `UserNotConnectedError` means the person never connected, Frappe could not refresh their token (it logs why, as `Token Refresh Error`), or the token held for them was issued for someone else, such as another person signed in to the identity provider in the same browser. Each time, the person connects again.
+- A refresh commits the database transaction, since Frappe saves Token Cache with a commit, and waits on the identity provider with no timeout. Make these calls outside a transaction that may have to roll back, such as in a document's `validate`.
+- Frappe refreshes a token only once it has expired by its own clock, so a 401 is returned as it is, without a retry.
+- Token Cache keeps a person's token after their session ends, and logging out does not delete it. It stops working when its refresh token expires at the identity provider.
+- A System Manager on the calling instance can read every connected person's tokens, and can point the Connected App's token endpoint elsewhere to receive their refresh tokens and the client's secret. They can therefore act on the called instance as any connected person who holds no administrative role there: grant System Manager on the calling instance with that in mind.
+- Frappe refreshes a token under a lock that holds within one server only. Not tried with several servers sharing a site, where Keycloak's refresh token rotation could make one of two refreshes at the same moment fail.
+- Multi-factor authentication is not checked on these calls: a token taken while the person was already signed in to the identity provider need not show it.

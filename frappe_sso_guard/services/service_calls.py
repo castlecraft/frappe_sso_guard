@@ -1,16 +1,17 @@
 # Copyright (c) 2026, International Committee of the Red Cross and contributors
 # For license information, please see license.txt
 
-"""Calls from this instance to another Frappe instance, authenticated as this instance's own service.
+"""Calls from this instance to another Frappe instance, as this instance's own service or as a person.
 
-The other instance accepts the token through its SSO Service Account mapping, in
-guard/service_accounts.py. Only the service's own identity is carried: calls made for a user,
-idempotency, queueing and what to do while the other instance is down are left to their callers.
+The other instance accepts a service's token through its SSO Service Account mapping, and a person's
+through the binding that person's sign-in made there, in guard/service_accounts.py. Idempotency,
+queueing and what to do while the other instance is down are left to the callers.
 """
 
 from typing import Any
 
 import frappe
+import jwt
 import requests
 
 from frappe_sso_guard.services.idp import (
@@ -19,8 +20,10 @@ from frappe_sso_guard.services.idp import (
 	TokenRequestError,
 	get_idp_type,
 	get_openid_configuration,
+	get_provider_key,
 	request_client_credentials_token,
 )
+from frappe_sso_guard.services.user_matching import get_bound_users, get_user_immutable_id
 
 TOKEN_CACHE_PREFIX = "sso_service_token"
 # A token is renewed this long before it expires, so that it cannot expire between the cache and the
@@ -70,19 +73,85 @@ def call_instance(
 	identity provider may have revoked it or rotated its keys before it expired. A second 401 is
 	returned as it is. The request is sent twice in that case, so data must not be a stream.
 	"""
-
-	def send() -> requests.Response:
-		token_headers = {**(headers or {}), "Authorization": f"Bearer {get_service_token(audience)}"}
-		return requests.request(
-			method, url, params=params, json=json, data=data, headers=token_headers, timeout=timeout
-		)
-
-	response = send()
+	request = {"params": params, "json": json, "data": data, "headers": headers, "timeout": timeout}
+	response = _send(method, url, get_service_token(audience), **request)
 	if response.status_code == 401:
 		issuer, client_id, _client_secret = _get_service_identity()
 		frappe.cache.delete_value(get_token_cache_key(issuer, client_id, audience))
-		response = send()
+		response = _send(method, url, get_service_token(audience), **request)
 	return response
+
+
+class UserNotConnectedError(Exception):
+	"""The person holds no token for the Connected App that can be sent: they never connected, Frappe could
+	not refresh the token, or it was issued for someone else. Each time, they connect again, in a browser."""
+
+
+def call_instance_as_user(
+	method: str,
+	url: str,
+	connected_app: str,
+	*,
+	user: str | None = None,
+	params: dict[str, Any] | None = None,
+	json: Any = None,
+	data: dict[str, Any] | str | bytes | None = None,
+	headers: dict[str, str] | None = None,
+	timeout: float = CALL_TIMEOUT_SECONDS,
+) -> requests.Response:
+	"""Sends a request to another instance with a person's own token, so that it runs there as that person.
+
+	The token comes from the Frappe Connected App this instance holds for the other one: the person
+	connects to it once, and Frappe keeps the token in Token Cache and refreshes it once expired. The
+	other instance accepts it when its sso_user_token_clients names the Connected App's client.
+
+	- user is the signed-in person by default. Nothing here checks a permission: never take it from a
+	  request.
+	- A refresh commits the database transaction, as Frappe saves Token Cache with a commit, and waits on
+	  the identity provider with no timeout. Call this outside a transaction that may have to roll back,
+	  such as a document's validate.
+	- A 401 is returned as it is, since Frappe offers no way to refresh a token before its expiry.
+	"""
+	user = user or frappe.session.user
+	app = frappe.get_doc("Connected App", connected_app)
+	# First: Frappe would try to refresh a connection never finished, and fail on it each time.
+	held = app.get_token_cache(user)
+	if not (held and held.get_password("access_token", raise_exception=False)):
+		raise UserNotConnectedError(f"{user} has not connected to {connected_app}")
+	token_cache = app.get_active_token(user)
+	access_token = token_cache and token_cache.get_password("access_token", raise_exception=False)
+	if not access_token:
+		raise UserNotConnectedError(
+			f"{user}'s token for {connected_app} could not be refreshed: see Error Log"
+		)
+	# Frappe keeps whatever token the identity provider issued for its session in the browser, whoever's.
+	if _get_token_owner(access_token) != user:
+		raise UserNotConnectedError(f"The token {connected_app} holds for {user} was issued for someone else")
+	return _send(
+		method, url, access_token, params=params, json=json, data=data, headers=headers, timeout=timeout
+	)
+
+
+def _get_token_owner(access_token: str) -> str | None:
+	"""The account bound here to the identity the token was issued for, found as the other instance does."""
+	try:
+		# Read, not trusted: the token came from the identity provider's token endpoint to this server, and
+		# the other instance verifies it.
+		claims = jwt.decode(access_token, options={"verify_signature": False})
+		identifier = get_user_immutable_id(claims, get_idp_type())
+	except (jwt.PyJWTError, ValueError):
+		return None
+	bound_users = get_bound_users(get_provider_key(), identifier)
+	return bound_users[0] if len(bound_users) == 1 else None
+
+
+def _send(
+	method: str, url: str, token: str, *, headers: dict[str, str] | None, **request: Any
+) -> requests.Response:
+	# The token replaces any Authorization header the caller gave.
+	return requests.request(
+		method, url, headers={**(headers or {}), "Authorization": f"Bearer {token}"}, **request
+	)
 
 
 def _get_service_identity() -> tuple[str, str, str]:

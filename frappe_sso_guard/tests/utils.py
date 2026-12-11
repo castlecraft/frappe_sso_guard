@@ -80,6 +80,21 @@ def _delete_user(user: str, force: bool) -> None:
 	frappe.db.commit()
 
 
+def remove_connected_app(connected_app: str) -> None:
+	"""Removes a Connected App committed for other threads to see, with its Token Caches and what deleting
+	them leaves behind. Deleting the Token Cache rows alone would leave their scopes."""
+	token_caches = tuple(
+		frappe.get_all("Token Cache", filters={"connected_app": connected_app}, pluck="name")
+	)
+	for token_cache in token_caches:
+		frappe.delete_doc("Token Cache", token_cache, ignore_permissions=True, delete_permanently=True)
+	frappe.delete_doc("Connected App", connected_app, ignore_permissions=True, delete_permanently=True)
+	remove_traces_of_deleted("Token Cache", token_caches)
+	remove_traces_of_deleted("Connected App", (connected_app,))
+	# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- reviewed: the Connected App was committed for other threads to see, so its removal is committed too.
+	frappe.db.commit()
+
+
 def remove_traces_of_deleted_users(users: tuple[str, ...]) -> None:
 	# Deleting a User ends its sessions, which logs that, and deletes its Notification Settings.
 	frappe.db.delete("Activity Log", {"user": ("in", users)})

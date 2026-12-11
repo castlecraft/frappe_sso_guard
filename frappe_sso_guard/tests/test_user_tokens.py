@@ -2,21 +2,27 @@
 # For license information, please see license.txt
 
 import json
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import frappe
+from frappe.integrations.doctype.connected_app.connected_app import ConnectedApp, OAuth2Session
 from frappe.tests import IntegrationTestCase
 from frappe.utils import set_request
 
 from frappe_sso_guard.guard import service_accounts
+from frappe_sso_guard.services import service_calls
 from frappe_sso_guard.services.audit import get_audit_logger
+from frappe_sso_guard.services.service_calls import UserNotConnectedError, call_instance_as_user
 from frappe_sso_guard.tests.utils import (
+	PEER_URL,
+	SERVICE_ISSUER,
 	WHOAMI,
 	ServiceAccountSite,
 	SignedTokenSite,
 	delete_user,
 	refusal_reasons,
+	remove_connected_app,
 )
 
 PROVIDER = "test_sso_user_tokens"
@@ -277,3 +283,184 @@ class TestUserAndServiceTokens(PersonSite, ServiceAccountSite, IntegrationTestCa
 		self.assertEqual(
 			self.refused(self.person_token()), ["More than one account here is bound to this person"]
 		)
+
+
+class ConnectedPersonSite(PersonSite):
+	"""A PersonSite with the Connected App the calling instance holds for the person's client."""
+
+	def setUp(self):
+		super().setUp()
+		self.connected_app = frappe.get_doc(
+			{
+				"doctype": "Connected App",
+				"provider_name": "Another instance",
+				"client_id": self.person_client,
+				"client_secret": "synthetic-test-secret-value",
+				"authorization_uri": SERVICE_ISSUER + "/protocol/openid-connect/auth",
+				"token_uri": SERVICE_ISSUER + "/protocol/openid-connect/token",
+			}
+		).insert()
+		# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- reviewed: the requests run on their own thread and connection, which see committed records only.
+		frappe.db.commit()
+		# Runs before _remove_person: the person's Token Cache goes before the person.
+		self.addCleanup(self._remove_connected_app)
+
+	def _remove_connected_app(self):
+		frappe.db.rollback()
+		remove_connected_app(self.connected_app.name)
+
+	def connect(self, access_token: str, user: str | None = None, expires_in: int = 300):
+		"""What the person's connecting to the Connected App leaves in Token Cache. Frappe commits it."""
+		token_cache = frappe.new_doc("Token Cache")
+		token_cache.connected_app = self.connected_app.name
+		token_cache.user = user or self.person.name
+		token_cache.update_data(
+			{
+				"access_token": access_token,
+				"refresh_token": "synthetic-refresh-token",
+				"expires_in": expires_in,
+				"token_type": "Bearer",
+			}
+		)
+
+
+class TestCallsAsUser(ConnectedPersonSite, IntegrationTestCase):
+	"""The calling side: the token Frappe's Connected App holds for the person is sent, and nothing else."""
+
+	def setUp(self):
+		super().setUp()
+		self.sent = []
+		self.replies = []
+		self.enterContext(patch.object(service_calls.requests, "request", side_effect=self._send))
+
+	def _send(self, method, url, **kwargs):
+		self.sent.append({"method": method, "url": url, **kwargs})
+		return self.replies.pop(0) if self.replies else MagicMock(status_code=200)
+
+	def _call(self, **kwargs):
+		return call_instance_as_user("GET", PEER_URL + WHOAMI, self.connected_app.name, **kwargs)
+
+	def test_the_persons_token_is_sent_with_the_callers_own_headers(self):
+		token = self.person_token()
+		self.connect(token)
+		reply = call_instance_as_user(
+			"POST",
+			f"{PEER_URL}/api/method/ping",
+			self.connected_app.name,
+			user=self.person.name,
+			headers={"X-Test": "1", "Authorization": "Bearer another"},
+			json={"a": 1},
+		)
+		self.assertEqual(reply.status_code, 200)
+		sent = self.sent[0]
+		self.assertEqual(sent["headers"], {"X-Test": "1", "Authorization": f"Bearer {token}"})
+		self.assertEqual(sent["json"], {"a": 1})
+		self.assertEqual(sent["timeout"], service_calls.CALL_TIMEOUT_SECONDS)
+
+	def test_the_signed_in_person_is_the_default(self):
+		token = self.person_token()
+		self.connect(token)
+		# nosemgrep: frappe-semgrep-rules.rules.security.frappe-setuser -- reviewed: the call is made from the person's own session; the test's records stay Administrator's.
+		frappe.set_user(self.person.name)
+		self.addCleanup(frappe.set_user, "Administrator")
+		self._call()
+		self.assertEqual(self.sent[0]["headers"]["Authorization"], f"Bearer {token}")
+
+	def test_a_person_who_has_not_connected_is_told_so_and_nothing_is_sent(self):
+		with self.assertRaisesRegex(UserNotConnectedError, "has not connected"):
+			self._call(user=self.person.name)
+		self.assertEqual(self.sent, [])
+
+	def test_a_connection_never_finished_is_not_refreshed(self):
+		# What starting to connect leaves until the identity provider sends the person back.
+		frappe.get_doc(
+			{
+				"doctype": "Token Cache",
+				"connected_app": self.connected_app.name,
+				"user": self.person.name,
+				"state": "synthetic-state",
+			}
+		).insert(ignore_permissions=True)
+		# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- reviewed: as Frappe commits a Token Cache itself; removed in cleanup.
+		frappe.db.commit()
+		with (
+			patch.object(OAuth2Session, "refresh_token") as refresh,
+			self.assertRaisesRegex(UserNotConnectedError, "has not connected"),
+		):
+			self._call(user=self.person.name)
+		refresh.assert_not_called()
+		self.assertEqual(self.sent, [])
+
+	def test_an_expired_token_is_refreshed_by_frappe_before_the_call(self):
+		self.connect(self.person_token(), expires_in=-60)
+		refreshed = {"access_token": self.person_token(), "expires_in": 300, "token_type": "Bearer"}
+		with patch.object(OAuth2Session, "refresh_token", return_value=refreshed):
+			self._call(user=self.person.name)
+		self.assertEqual(self.sent[0]["headers"]["Authorization"], f"Bearer {refreshed['access_token']}")
+
+	def test_a_token_frappe_cannot_refresh_is_not_sent(self):
+		self.connect(self.person_token(), expires_in=-60)
+		with (
+			patch.object(OAuth2Session, "refresh_token", side_effect=ValueError("refused")),
+			# Error Log is MyISAM: a row would outlive the test's rollback.
+			patch.object(ConnectedApp, "log_error") as log_error,
+			self.assertRaisesRegex(UserNotConnectedError, "could not be refreshed"),
+		):
+			self._call(user=self.person.name)
+		log_error.assert_called_once_with("Token Refresh Error")
+		self.assertEqual(self.sent, [])
+
+	def test_a_token_issued_for_someone_else_is_not_sent(self):
+		# Another person was signed in to the identity provider in the browser that connected.
+		for token in (self.person_token(sub=str(uuid4())), "not-a-token"):
+			with self.subTest(token=token):
+				frappe.db.delete("Token Cache", {"connected_app": self.connected_app.name})
+				self.connect(token)
+				with self.assertRaisesRegex(UserNotConnectedError, "issued for someone else"):
+					self._call(user=self.person.name)
+		self.assertEqual(self.sent, [])
+
+	def test_a_refusal_is_returned_as_it_is(self):
+		self.connect(self.person_token())
+		self.replies = [MagicMock(status_code=401)]
+		self.assertEqual(self._call(user=self.person.name).status_code, 401)
+		self.assertEqual(len(self.sent), 1)
+
+	def test_the_call_takes_no_request_argument_that_could_replace_its_token(self):
+		self.connect(self.person_token())
+		with self.assertRaises(TypeError):
+			self._call(user=self.person.name, auth=("user", "password"))
+		self.assertEqual(self.sent, [])
+
+
+class TestCallsAsUserThroughThisSite(ConnectedPersonSite, IntegrationTestCase):
+	"""This site calls itself as if it were another instance, with the person's token from its Connected App.
+
+	A real call between two instances with a real Keycloak is in test_two_instances.
+	"""
+
+	def setUp(self):
+		super().setUp()
+		self.enterContext(patch.object(service_calls.requests, "request", side_effect=self.through_this_site))
+
+	def _call(self):
+		return call_instance_as_user("GET", PEER_URL + WHOAMI, self.connected_app.name, user=self.person.name)
+
+	def test_the_called_side_runs_the_request_as_the_person(self):
+		self.connect(self.person_token())
+		reply = self._call()
+		self.assertEqual(reply.status_code, 200)
+		self.assertEqual(reply.json()["message"], self.person.name)
+
+	def test_a_person_unknown_to_the_called_side_is_refused(self):
+		self.connect(self.person_token())
+		# The called side binds people under a provider key of its own, which has no binding for this person.
+		with patch.object(service_accounts, "get_provider_key", return_value="another-instance"):
+			self.assertEqual(self._call().status_code, 401)
+
+	def test_entra_id_end_to_end(self):
+		tenant = self.bind_entra_identity()
+		self.connect(self.entra_person_token(tenant))
+		reply = self._call()
+		self.assertEqual(reply.status_code, 200)
+		self.assertEqual(reply.json()["message"], self.person.name)
