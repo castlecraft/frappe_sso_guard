@@ -394,7 +394,7 @@ curl -s -H "Authorization: Bearer <access_token>" <other site URL>/api/method/fr
 
 #### Issue a native Frappe API key
 
-If the integration uses Frappe’s own key and secret, open the dedicated **User**. With forced SSO, a System Manager must set **Restrict IP** to approved addresses and enable **Allowed To Hold An API Key**. Save, then use **Generate Keys** under **API Access**. Accounts holding Administrator, System Manager, UCM Administrator or UCM Data Manager roles are ineligible. The caller sends `Authorization: token <api_key>:<api_secret>`.
+If the integration uses Frappe’s own key and secret, open the dedicated **User**. With forced SSO, a System Manager must set **Restrict IP** to approved addresses and enable **Allowed To Hold An API Key**. Save, then use **Generate Keys** under **API Access**. Accounts holding an [administrative role](docs/02-configuration-and-deployment.md#administrative-roles) are ineligible. The caller sends `Authorization: token <api_key>:<api_secret>`.
 
 ![User API Access section with Generate Keys and Allowed To Hold An API Key selected](docs/images/user-guide/api-keys.png)
 

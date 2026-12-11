@@ -4,7 +4,7 @@
 import frappe
 from frappe import _
 
-from frappe_sso_guard.guard.session_guard import ADMIN_ROLES, is_sso_forced, is_web_request
+from frappe_sso_guard.guard.session_guard import get_admin_roles, is_sso_forced, is_web_request
 from frappe_sso_guard.services.audit import log_audit_event
 
 API_KEY_ALLOWED_FIELD = "sso_api_key_allowed"
@@ -31,7 +31,7 @@ def validate_user_api_key(doc, method=None):
 		frappe.throw(_("This user is not flagged to hold an API key."), exc=frappe.PermissionError)
 	if not doc.restrict_ip:
 		frappe.throw(_("A user holding an API key must have Restrict IP set."), exc=frappe.PermissionError)
-	if {row.role for row in doc.get("roles")} & set(ADMIN_ROLES):
+	if {row.role for row in doc.get("roles")} & get_admin_roles():
 		frappe.throw(
 			_("A user holding an API key cannot hold an administrative role."), exc=frappe.PermissionError
 		)

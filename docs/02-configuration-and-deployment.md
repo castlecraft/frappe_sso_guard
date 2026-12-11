@@ -16,7 +16,7 @@ Add the following keys to your site's `site_config.json`:
 - **`force_sso`** (`1` or `0`):
   - Neither applies to a site without `sso_issuer`: with no identity provider to sign in through, the guard holds no one to it, and every user signs in as without the app.
   - `1`, the default when the key is absent: only the identity provider opens a web session, apart from the break-glass account. See [Closing the Other Sign-In Paths](#4-closing-the-other-sign-in-paths).
-  - `0`: For a site whose users include people the identity provider does not know. Others may use a password or email link, but a User bound to the identity provider, or holding System Manager, UCM Administrator or UCM Data Manager, is still refused any session the identity provider did not open. That includes Administrator, on a development or demo site too: use `bench browse`, or name the account in `sso_break_glass_user`. For the demo accounts of a development or test site, see `sso_password_users`.
+  - `0`: For a site whose users include people the identity provider does not know. Others may use a password or email link, but a User bound to the identity provider, or holding an [administrative role](#administrative-roles), is still refused any session the identity provider did not open. That includes Administrator, on a development or demo site too: use `bench browse`, or name the account in `sso_break_glass_user`. For the demo accounts of a development or test site, see `sso_password_users`.
 - **`sso_issuer`** (required): Pinned issuer URL, exactly as the `iss` claim and the discovery document give it. Sign-in is refused without it. The authorization, token and key endpoints all come from this issuer's discovery document, whatever the Social Login Key says.
   - Keycloak: `https://<host>/realms/<realm>`
   - Entra ID: `https://login.microsoftonline.com/<tenant-id>/v2.0`
@@ -40,6 +40,19 @@ Frappe's web processes keep the site config for 60 seconds, so a change to any o
 - Register `https://<your-frappe-domain>/login` as a valid post-logout redirect URI.
 - Issue tokens to assigned users only: user assignment required in Entra ID, client access limited to its groups in Keycloak.
 - Entra ID: add the `email` and `xms_edov` optional claims to the ID token. Without `xms_edov` an existing account cannot be bound, and without `email` no account can be bound or created.
+
+### Administrative roles
+
+To make the guard treat the roles of an app as administrative, name them in the app's `hooks.py`:
+
+```python
+sso_admin_roles = ["My App Administrator", "My App Data Manager"]
+```
+
+The guard always treats Administrator and System Manager as administrative, and adds the roles that the installed apps name. A user with an administrative role:
+
+- cannot sign in with a password when `force_sso` is `0`, unless `sso_password_users` names the account;
+- cannot hold an API key. See [API Keys](#9-api-keys).
 
 ---
 
@@ -165,7 +178,7 @@ To stop it, set an empty list:
 bench --site <site-name> set-config sso_password_users '[]' --parse
 ```
 
-**Why it is necessary.** With `force_sso` at `0`, the guard still refuses a password to every account with an administrative role (System Manager, UCM Administrator or UCM Data Manager). Thus the demo Data Managers of a test site cannot sign in when the site has an identity provider.
+**Why it is necessary.** With `force_sso` at `0`, the guard still refuses a password to every account with an [administrative role](#administrative-roles). Thus the demo administrators of a test site cannot sign in when the site has an identity provider.
 
 **Never set it on a site with real people.** A System Manager can create an account that matches the pattern and give it any role. The site config is used because only a person with shell access can change it.
 
@@ -242,7 +255,7 @@ An API key opens no session, so neither the session guard nor the session's end 
 
 - has **Allowed To Hold An API Key** ticked, on the User's API Access section;
 - has **Restrict IP** set, to the VPN's ranges;
-- holds none of System Manager, Administrator, UCM Administrator and UCM Data Manager.
+- holds no [administrative role](#administrative-roles).
 
 The same rules refuse those changes on a User who already holds a key. A key created from a bench command is not refused.
 
@@ -316,6 +329,11 @@ Off by default. With **Set Teams From Identity Provider Groups** on in SSO Ident
 **A mapper removed by mistake** takes people out of these teams as they sign in. It fails safe, and they return at their next sign-in after it is restored. **Team Removed** rows in the log show it happening.
 
 Each change is logged as **Team Added** or **Team Removed**, with the team, the group and the token's `iat`.
+
+**For an app holding teams**, two hooks connect it to this app, so that neither app imports the other:
+
+- The app names its function in `sso_set_user_teams`. This app calls it at each sign-in with the user and the groups of the token, and logs the changes it returns.
+- The app reads `sso_team_membership_from_idp`, which this app sets. Each function it names returns whether the site takes team members from the identity provider.
 
 **Simple for now**, and open to change:
 

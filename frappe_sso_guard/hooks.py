@@ -24,7 +24,7 @@ override_whitelisted_methods = {
 }
 
 # Lets an app holding teams ask whether this site takes their members from the identity provider.
-ucm_team_membership_from_idp = "frappe_sso_guard.services.team_membership.is_enabled"
+sso_team_membership_from_idp = "frappe_sso_guard.services.team_membership.is_enabled"
 
 after_install = "frappe_sso_guard.install.after_install"
 after_migrate = "frappe_sso_guard.install.after_migrate"

@@ -103,12 +103,24 @@ def test_bound_user_is_refused_even_when_sso_is_not_forced(mock_frappe):
 		enforce_session_guard(login_as())
 
 
-@pytest.mark.parametrize("role", ["System Manager", "UCM Administrator", "UCM Data Manager", "Administrator"])
+APP_ADMIN_ROLE = "App Administrator"
+
+
+@pytest.mark.parametrize("role", ["System Manager", "Administrator", APP_ADMIN_ROLE])
 def test_admin_role_is_refused_even_when_sso_is_not_forced(mock_frappe, role):
+	"""Frappe's administrative roles, and one an app names under the sso_admin_roles hook."""
 	mock_frappe.conf["force_sso"] = 0
+	mock_frappe.get_hooks.return_value = [APP_ADMIN_ROLE]
 	mock_frappe.get_roles.return_value = ["Desk User", role]
 	with pytest.raises(frappe.PermissionError):
 		enforce_session_guard(login_as())
+
+
+def test_a_role_no_app_names_as_administrative_is_let_through_when_sso_is_not_forced(mock_frappe):
+	mock_frappe.conf["force_sso"] = 0
+	mock_frappe.get_hooks.return_value = []
+	mock_frappe.get_roles.return_value = ["Desk User", APP_ADMIN_ROLE]
+	enforce_session_guard(login_as())
 
 
 def test_break_glass_account_is_allowed_when_sso_is_not_forced_though_an_administrator(mock_frappe, audit):
@@ -127,7 +139,8 @@ def password_users(mock_frappe, value, force_sso=0):
 	"""A demo Data Manager, and the site config naming value in sso_password_users."""
 	mock_frappe.conf["force_sso"] = force_sso
 	mock_frappe.conf["sso_password_users"] = value
-	mock_frappe.get_roles.return_value = ["Desk User", "UCM Data Manager"]
+	mock_frappe.get_hooks.return_value = [APP_ADMIN_ROLE]
+	mock_frappe.get_roles.return_value = ["Desk User", APP_ADMIN_ROLE]
 
 
 @pytest.mark.parametrize("value", [["*@example.org"], ["DATA.MANAGER.*@EXAMPLE.ORG"], "*@example.org"])
