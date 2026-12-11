@@ -24,30 +24,53 @@ PEER_URL = "https://peer.example.org"
 
 def remove_traces_of_deleted(doctype: str, names: tuple[str, ...]) -> None:
 	"""A test that had to commit its records also commits what deleting them leaves behind."""
+	if not names:
+		return
 	frappe.db.delete("Deleted Document", {"deleted_doctype": doctype, "deleted_name": ("in", names)})
 	subjects = tuple(f"{doctype} {name}" for name in names)
-	frappe.db.delete("Comment", {"comment_type": "Deleted", "subject": ("in", subjects)})
+	# reference_doctype leads an index; the subject alone would read every comment on a large site.
+	frappe.db.delete(
+		"Comment", {"reference_doctype": doctype, "comment_type": "Deleted", "subject": ("in", subjects)}
+	)
 
 
-def delete_user(user: str, attempts: int = 10, force: bool = False) -> None:
-	"""Deletes a test User, trying again while another process holds a lock on Contact.
+def retry_on_conflict(function, *args, attempts: int = 10):
+	"""Runs a cleanup that ends in a commit, again from a rollback for as long as the database refuses it.
 
-	Deleting a User clears Contact.user, which has no index, so the update locks every Contact and
-	deadlocks with any other process writing contacts on a shared development site.
+	On a shared development site other processes write the same tables. MariaDB then reports a deadlock or,
+	with innodb_snapshot_isolation, a row changed since the transaction read it (error 1020); Frappe raises
+	both as QueryDeadlockError. Commit what must stay before calling it.
 	"""
 	for attempt in range(1, attempts + 1):
-		if not frappe.db.exists("User", user):
-			return
 		try:
-			frappe.delete_doc("User", user, force=force, delete_permanently=True)
-			# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- reviewed: the user was committed for other threads to see, so its removal is committed too.
-			frappe.db.commit()
-			return
+			return function(*args)
 		except frappe.QueryDeadlockError:
 			frappe.db.rollback()
 			if attempt == attempts:
 				raise
 			time.sleep(attempt)
+
+
+def delete_user(user: str, attempts: int = 10, force: bool = False) -> None:
+	"""Deletes a test User committed for other threads to see, with the Contact Frappe made for it and what
+	deleting both leaves behind.
+
+	Deleting a User only unlinks its Contact. It also clears Contact.user, which has no index, so the update
+	locks every Contact and deadlocks with any other process writing contacts on a shared development site.
+	"""
+	retry_on_conflict(_delete_user, user, force, attempts=attempts)
+
+
+def _delete_user(user: str, force: bool) -> None:
+	contacts = tuple(frappe.get_all("Contact", filters={"user": user}, pluck="name"))
+	for contact in contacts:
+		frappe.delete_doc("Contact", contact, force=True, ignore_permissions=True, delete_permanently=True)
+	remove_traces_of_deleted("Contact", contacts)
+	if frappe.db.exists("User", user):
+		frappe.delete_doc("User", user, force=force, delete_permanently=True)
+	remove_traces_of_deleted_users((user,))
+	# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- reviewed: the user was committed for other threads to see, so its removal and what that left behind are committed too.
+	frappe.db.commit()
 
 
 def remove_traces_of_deleted_users(users: tuple[str, ...]) -> None:
@@ -122,6 +145,7 @@ class ServiceAccountSite:
 	def _remove_records(self):
 		frappe.db.rollback()
 		frappe.delete_doc("SSO Service Account", self.mapping.name, delete_permanently=True)
+		remove_traces_of_deleted("SSO Service Account", (self.mapping.name,))
 		frappe.db.delete("SSO Identity Assignment Log", {"user": self.user.name})
 		# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- reviewed: removes the records setUp committed, before the user, whose deletion may be retried.
 		frappe.db.commit()
