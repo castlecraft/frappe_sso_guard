@@ -34,6 +34,23 @@ def get_user_immutable_id(claims: dict[str, Any], idp_type: str) -> str:
 		return str(sub)
 
 
+def get_bound_users(provider_key: str | None, immutable_id: str) -> list[str]:
+	"""The accounts a sign-in through this provider bound to this identifier: one at most, unless someone
+	edited the bindings by hand.
+
+	Identity claims are case-sensitive, including on databases with a case-insensitive collation.
+	"""
+	if not provider_key:
+		return []
+	bindings = frappe.db.get_values(
+		"User Social Login",
+		{"provider": provider_key, "userid": immutable_id, "parenttype": "User"},
+		["parent", "userid"],
+		as_dict=True,
+	)
+	return sorted({binding.parent for binding in bindings if binding.userid == immutable_id})
+
+
 def is_email_verified(claims: dict[str, Any], idp_type: str) -> bool:
 	"""Checks whether the email claim was verified by the identity provider.
 
@@ -62,12 +79,18 @@ def find_or_bind_user(
 	_check_mfa(claims, immutable_id)
 	claim_email = (claims.get("email") or "").strip().lower()
 
-	bound_user = frappe.db.get_value(
-		"User Social Login",
-		{"provider": provider_key, "userid": immutable_id, "parenttype": "User"},
-		"parent",
-	)
-	if bound_user:
+	bound_users = get_bound_users(provider_key, immutable_id)
+	if len(bound_users) > 1:
+		# Signing in to one of them would be a guess, and the email path would bind yet another.
+		_refuse(
+			_("More than one account is linked to your identity. Please contact your administrator."),
+			immutable_id,
+			reason="More than one account is bound to this identifier",
+			details={"users": bound_users},
+			notify=True,
+		)
+	if bound_users:
+		bound_user = bound_users[0]
 		_check_can_sign_in(bound_user, immutable_id)
 		_note_changed_email(bound_user, claim_email, immutable_id)
 		return bound_user

@@ -580,6 +580,25 @@ class TestCallback(IntegrationTestCase):
 		self.assertFalse(frappe.db.exists("User", "new.address@example.org"))
 		self.assertTrue(self._logged("Email Changed", user="sso.person@example.org", status="Warning"))
 
+	def test_an_identifier_bound_in_another_case_is_another_identifier(self):
+		# The collation matches the binding, but the identifier is another: the sign-in goes on by email,
+		# to an account bound already.
+		self._use(_keycloak(sub="KC-SUBJECT-1"), "Keycloak")
+		self._bound_user()
+		self._sign_in()
+		self._assert_refused()
+		self.assertTrue(
+			self._logged("Session Refused", user="sso.person@example.org", idp_identifier="KC-SUBJECT-1")
+		)
+
+	def test_an_identifier_bound_to_two_accounts_signs_in_to_neither(self):
+		self._use(_keycloak(), "Keycloak")
+		self._bound_user()
+		self._bound_user(email="other.person@example.org")
+		self._sign_in()
+		self._assert_refused()
+		self.assertTrue(self._logged("Session Refused", idp_identifier="kc-subject-1"))
+
 	def test_changed_email_held_by_another_user_is_refused(self):
 		self._use(_keycloak(email="taken@example.org"), "Keycloak")
 		self._bound_user()
