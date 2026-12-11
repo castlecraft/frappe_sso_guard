@@ -80,11 +80,12 @@ def remove_traces_of_deleted_users(users: tuple[str, ...]) -> None:
 	remove_traces_of_deleted("Notification Settings", users)
 
 
-class ServiceAccountSite:
-	"""For an IntegrationTestCase: a mapped integration user, and the site set to accept its service tokens.
+class SignedTokenSite:
+	"""For an IntegrationTestCase: the site set to accept tokens its pinned issuer signs for a client.
 
-	Requests go through the real request pipeline on their own thread, so the records are committed and
-	removed afterwards. The tokens are signed with a local key that stands in for the identity provider's.
+	Requests go through the real request pipeline on their own thread, so what a test makes for them is
+	committed and removed afterwards. The tokens are signed with a local key that stands in for the identity
+	provider's.
 	"""
 
 	@classmethod
@@ -93,12 +94,11 @@ class ServiceAccountSite:
 		cls.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 	def setUp(self):
-		# nosemgrep: frappe-semgrep-rules.rules.security.frappe-setuser -- reviewed: the test's own records are made as Administrator, the requests run as the mapped user.
+		# nosemgrep: frappe-semgrep-rules.rules.security.frappe-setuser -- reviewed: the test's own records are made as Administrator, the requests run as the user the token maps to.
 		frappe.set_user("Administrator")
 		self.subject = str(uuid4())
 		self.calls = 0
 		self.client_id = f"service-{self.subject}"
-		self.email = f"{self.client_id}@example.org"
 		self.client = get_test_client(use_cookies=False)
 		# get_site_config also runs on the thread serving each HTTP request.
 		read_config = frappe.get_site_config
@@ -119,37 +119,12 @@ class ServiceAccountSite:
 		jwks = self.enterContext(patch.object(service_accounts, "get_jwk_client")).return_value
 		# Fixed here: a token signed by any other key must fail, as it would against the real key set.
 		jwks.get_signing_key_from_jwt.return_value = SimpleNamespace(key=self.key.public_key())
-		self.user = frappe.get_doc(
-			{
-				"doctype": "User",
-				"email": self.email,
-				"first_name": "Integration",
-				"user_type": "Website User",
-				"send_welcome_email": 0,
-			}
-		).insert()
-		self.mapping = frappe.get_doc(
-			{
-				"doctype": "SSO Service Account",
-				"client_id": self.client_id,
-				"subject": self.subject,
-				"user": self.user.name,
-				"enabled": 1,
-			}
-		).insert()
-		# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- reviewed: the requests run on their own thread and connection, which see committed records only.
-		frappe.db.commit()
-		self.addCleanup(self._remove_records)
 		self.use_idp_type("Keycloak")
 
-	def _remove_records(self):
-		frappe.db.rollback()
-		frappe.delete_doc("SSO Service Account", self.mapping.name, delete_permanently=True)
-		remove_traces_of_deleted("SSO Service Account", (self.mapping.name,))
-		frappe.db.delete("SSO Identity Assignment Log", {"user": self.user.name})
-		# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- reviewed: removes the records setUp committed, before the user, whose deletion may be retried.
-		frappe.db.commit()
-		delete_user(self.user.name)
+	def set_config(self, **values):
+		"""Sets site config for this test, both here and on the thread serving each request."""
+		self.config.update(values)
+		frappe.conf.update(values)
 
 	def use_idp_type(self, idp_type: str):
 		saved = frappe.db.get_single_value("SSO Identity Settings", "idp_type", cache=False)
@@ -222,3 +197,42 @@ class ServiceAccountSite:
 			site=frappe.local.site,
 		)
 		return SimpleNamespace(status_code=reply.status_code, json=lambda: reply.json)
+
+
+class ServiceAccountSite(SignedTokenSite):
+	"""A SignedTokenSite with an integration user, to which SSO Service Account maps the client and
+	subject."""
+
+	def setUp(self):
+		super().setUp()
+		self.email = f"{self.client_id}@example.org"
+		self.user = frappe.get_doc(
+			{
+				"doctype": "User",
+				"email": self.email,
+				"first_name": "Integration",
+				"user_type": "Website User",
+				"send_welcome_email": 0,
+			}
+		).insert()
+		self.mapping = frappe.get_doc(
+			{
+				"doctype": "SSO Service Account",
+				"client_id": self.client_id,
+				"subject": self.subject,
+				"user": self.user.name,
+				"enabled": 1,
+			}
+		).insert()
+		# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- reviewed: the requests run on their own thread and connection, which see committed records only.
+		frappe.db.commit()
+		self.addCleanup(self._remove_records)
+
+	def _remove_records(self):
+		frappe.db.rollback()
+		frappe.delete_doc("SSO Service Account", self.mapping.name, delete_permanently=True)
+		remove_traces_of_deleted("SSO Service Account", (self.mapping.name,))
+		frappe.db.delete("SSO Identity Assignment Log", {"user": self.user.name})
+		# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- reviewed: removes the records setUp committed, before the user, whose deletion may be retried.
+		frappe.db.commit()
+		delete_user(self.user.name)

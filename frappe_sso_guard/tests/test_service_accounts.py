@@ -90,7 +90,7 @@ class TestServiceAccounts(ServiceAccountSite, IntegrationTestCase):
 		reply = self.get(f"{keys['api_key']}:{keys['api_secret']}", scheme="token")
 		self.assertEqual(reply.status_code, 200)
 		self.assertEqual(reply.json["message"], self.email)
-		self.config["sso_service_token_audience"] = ""
+		self.set_config(sso_service_token_audience="")
 		self.assertEqual(self.get(self._token()).status_code, 401)
 
 	def test_rechecks_roles_and_ip_restrictions(self):
