@@ -22,8 +22,9 @@ def token_endpoint(mock_frappe, mocker):
 		"sso_service_client_id": "calling-instance",
 		"sso_service_client_secret": SECRET,
 	}
-	mocker.patch.object(
-		service_calls, "get_openid_configuration", return_value={"token_endpoint": TOKEN_ENDPOINT}
+	mocker.patch(
+		"frappe_sso_guard.services.idp.get_openid_configuration",
+		return_value={"token_endpoint": TOKEN_ENDPOINT},
 	)
 	mocker.patch.object(service_calls, "get_idp_type", return_value="Keycloak")
 	post = mocker.patch.object(service_calls.requests, "post")
@@ -81,8 +82,9 @@ def test_a_refusal_does_not_repeat_the_secret(token_endpoint):
 
 
 def test_an_unusable_discovery_document_is_a_token_request_error(mocker, token_endpoint):
-	mocker.patch.object(
-		service_calls, "get_openid_configuration", side_effect=ValueError("names another issuer")
+	mocker.patch(
+		"frappe_sso_guard.services.idp.get_openid_configuration",
+		side_effect=ValueError("names another issuer"),
 	)
 	with pytest.raises(TokenRequestError):
 		get_service_token("peer")

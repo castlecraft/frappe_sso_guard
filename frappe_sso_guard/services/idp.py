@@ -4,6 +4,7 @@
 import base64
 import hashlib
 import hmac
+import re
 from typing import Any
 
 import frappe
@@ -19,6 +20,9 @@ HTTP_TIMEOUT_SECONDS = 10
 JWKS_CACHE: dict[str, PyJWKClient] = {}
 DEFAULT_SESSION_MAX_HOURS_LIMIT = 12
 ENTRA_ID = "Entra ID"
+ENTRA_SCOPE_SUFFIX = "/.default"
+# RFC 6749 error codes are words of these characters.
+OAUTH_ERROR_CODE = re.compile(r"[a-z_]{1,64}")
 
 
 class SSONotConfiguredError(Exception):
@@ -155,7 +159,72 @@ def exchange_code(
 
 
 class TokenRequestError(Exception):
-	"""The identity provider issued no access token. The message names the failure, never the credential."""
+	"""The identity provider issued no access token. The message names the failure, never the credential.
+
+	error is the OAuth error code of a refusal, such as invalid_grant, and None when the identity provider
+	could not be reached or did not say why it refused.
+	"""
+
+	def __init__(self, message: str, error: str | None = None):
+		super().__init__(message)
+		self.error = error
+
+
+def get_token_endpoint(issuer: str) -> str:
+	"""The pinned issuer's token endpoint, from its discovery document."""
+	try:
+		return get_openid_configuration(issuer)["token_endpoint"]
+	except requests.RequestException as e:
+		raise TokenRequestError(f"The identity provider could not be reached: {type(e).__name__}") from None
+	except ValueError:
+		# A document naming another issuer, or lacking an endpoint: no token may be asked of it.
+		raise TokenRequestError("The identity provider's discovery document is not usable") from None
+
+
+def get_audience_scope(audience: str, idp_type: str) -> str:
+	"""The scope that asks the identity provider for a token for another instance's audience."""
+	if idp_type == ENTRA_ID:
+		# Entra ID issues a token for an application's permissions as a whole, named by its .default scope.
+		return audience if audience.endswith(ENTRA_SCOPE_SUFFIX) else f"{audience}{ENTRA_SCOPE_SUFFIX}"
+	# Keycloak puts the audience in a token through a client scope; one named after it is requested.
+	return audience
+
+
+def request_token(token_endpoint: str, data: dict[str, str]) -> tuple[dict[str, Any], int]:
+	"""Posts a request to a token endpoint. Returns the answer, which holds an access token, and the
+	seconds that token lives, 0 when not given."""
+	try:
+		response = requests.post(token_endpoint, data=data, timeout=HTTP_TIMEOUT_SECONDS)
+	except requests.RequestException as e:
+		# Without the cause: its text can carry the request, and a logged traceback would print it.
+		raise TokenRequestError(f"The identity provider could not be reached: {type(e).__name__}") from None
+
+	try:
+		body = response.json()
+	except ValueError:
+		body = None
+	if response.status_code != 200:
+		error = body.get("error") if isinstance(body, dict) else None
+		# Only a code: the description is the identity provider's own text.
+		error = error if isinstance(error, str) and OAUTH_ERROR_CODE.fullmatch(error) else None
+		raise TokenRequestError(
+			f"The identity provider refused the request: {response.status_code} {error or ''}".rstrip(), error
+		)
+	if body is None:
+		raise TokenRequestError("The identity provider's answer is not JSON")
+
+	token = body.get("access_token") if isinstance(body, dict) else None
+	if not isinstance(token, str) or not token:
+		raise TokenRequestError("The identity provider returned no access token")
+	return body, get_token_lifetime(body)
+
+
+def get_token_lifetime(body: dict[str, Any]) -> int:
+	"""The seconds the access token of a token endpoint's answer lives, 0 when not given."""
+	try:
+		return int(body.get("expires_in") or 0)
+	except TypeError, ValueError:
+		return 0
 
 
 def request_client_credentials_token(
@@ -165,27 +234,8 @@ def request_client_credentials_token(
 	data = {"grant_type": "client_credentials", "client_id": client_id, "client_secret": client_secret}
 	if scope:
 		data["scope"] = scope
-	try:
-		response = requests.post(token_endpoint, data=data, timeout=HTTP_TIMEOUT_SECONDS)
-	except requests.RequestException as e:
-		# Without the cause: its text can carry the request, and a logged traceback would print it.
-		raise TokenRequestError(f"The identity provider could not be reached: {type(e).__name__}") from None
-
-	if response.status_code != 200:
-		raise TokenRequestError(f"The identity provider refused the credential: {response.status_code}")
-	try:
-		body = response.json()
-	except ValueError:
-		raise TokenRequestError("The identity provider's answer is not JSON") from None
-
-	token = body.get("access_token") if isinstance(body, dict) else None
-	if not isinstance(token, str) or not token:
-		raise TokenRequestError("The identity provider returned no access token")
-	try:
-		lifetime = int(body.get("expires_in") or 0)
-	except TypeError, ValueError:
-		lifetime = 0
-	return token, lifetime
+	body, lifetime = request_token(token_endpoint, data)
+	return body["access_token"], lifetime
 
 
 def verify_id_token(

@@ -14,11 +14,10 @@ import frappe
 import requests
 
 from frappe_sso_guard.services.idp import (
-	ENTRA_ID,
 	SSONotConfiguredError,
-	TokenRequestError,
+	get_audience_scope,
 	get_idp_type,
-	get_openid_configuration,
+	get_token_endpoint,
 	request_client_credentials_token,
 )
 
@@ -27,7 +26,6 @@ TOKEN_CACHE_PREFIX = "sso_service_token"
 # other instance, nor fall foul of a clock that runs ahead there.
 EXPIRY_MARGIN_SECONDS = 60
 CALL_TIMEOUT_SECONDS = 30
-ENTRA_SCOPE_SUFFIX = "/.default"
 
 
 def get_service_token(audience: str) -> str:
@@ -107,18 +105,5 @@ def get_token_cache_key(issuer: str, client_id: str, audience: str) -> str:
 
 
 def _request_token(issuer: str, client_id: str, client_secret: str, audience: str) -> tuple[str, int]:
-	if get_idp_type() == ENTRA_ID:
-		# Entra ID issues a token for an application's permissions as a whole, named by its .default scope.
-		scope = audience if audience.endswith(ENTRA_SCOPE_SUFFIX) else f"{audience}{ENTRA_SCOPE_SUFFIX}"
-	else:
-		# Keycloak puts the audience in a token through a client scope; one named after it is requested.
-		scope = audience
-
-	try:
-		token_endpoint = get_openid_configuration(issuer)["token_endpoint"]
-	except requests.RequestException as e:
-		raise TokenRequestError(f"The identity provider could not be reached: {type(e).__name__}") from None
-	except ValueError:
-		# A document naming another issuer, or lacking an endpoint: no token may be asked of it.
-		raise TokenRequestError("The identity provider's discovery document is not usable") from None
-	return request_client_credentials_token(token_endpoint, client_id, client_secret, scope)
+	scope = get_audience_scope(audience, get_idp_type())
+	return request_client_credentials_token(get_token_endpoint(issuer), client_id, client_secret, scope)

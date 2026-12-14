@@ -206,6 +206,53 @@ def test_exchange_code_sends_the_verifier_and_a_timeout(mocker):
 	assert post.call_args.kwargs["timeout"] == idp.HTTP_TIMEOUT_SECONDS
 
 
+def _token_reply(mocker, status_code, body):
+	post = mocker.patch.object(idp.requests, "post")
+	post.return_value.status_code = status_code
+	post.return_value.json.return_value = body
+	return post
+
+
+def test_a_token_request_returns_the_answer_and_the_tokens_lifetime(mocker):
+	post = _token_reply(mocker, 200, {"access_token": "token", "expires_in": "300", "refresh_token": "r"})
+	body, lifetime = idp.request_token(DISCOVERY["token_endpoint"], {"grant_type": "refresh_token"})
+	assert (body["refresh_token"], lifetime) == ("r", 300)
+	assert post.call_args.kwargs["timeout"] == idp.HTTP_TIMEOUT_SECONDS
+
+
+@pytest.mark.security
+@pytest.mark.parametrize(
+	("error", "kept"),
+	[
+		("invalid_grant", "invalid_grant"),
+		("interaction_required", "interaction_required"),
+		# Anything else than a code may be the identity provider's own text, even a token.
+		("AADSTS50076 eyJhbGciOi.payload.sig", None),
+		(["invalid_grant"], None),
+	],
+)
+def test_a_refusal_keeps_its_oauth_error_code_and_nothing_else(mocker, error, kept):
+	_token_reply(mocker, 400, {"error": error, "error_description": "eyJhbGciOi.payload.sig"})
+	with pytest.raises(idp.TokenRequestError) as refused:
+		idp.request_token(DISCOVERY["token_endpoint"], {"grant_type": "refresh_token"})
+	assert refused.value.error == kept
+	assert "eyJhbGciOi" not in str(refused.value)
+
+
+@pytest.mark.parametrize("body", [{"token_type": "Bearer"}, ["access_token"], {"access_token": ""}])
+def test_an_answer_without_an_access_token_is_refused(mocker, body):
+	_token_reply(mocker, 200, body)
+	with pytest.raises(idp.TokenRequestError) as refused:
+		idp.request_token(DISCOVERY["token_endpoint"], {"grant_type": "refresh_token"})
+	assert refused.value.error is None
+
+
+@pytest.mark.parametrize(("idp_type", "scope"), [("Keycloak", "peer"), ("Entra ID", "peer/.default")])
+def test_an_audience_is_asked_for_by_the_scope_each_provider_expects(idp_type, scope):
+	assert idp.get_audience_scope("peer", idp_type) == scope
+	assert idp.get_audience_scope("peer/.default", "Entra ID") == "peer/.default"
+
+
 @pytest.mark.security
 def test_valid_id_token_returns_its_claims(signing_key, jwk_client):
 	token = jwt.encode(make_claims(), signing_key, algorithm="RS256")

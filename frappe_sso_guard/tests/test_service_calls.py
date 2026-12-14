@@ -10,7 +10,7 @@ import requests
 from frappe.tests import IntegrationTestCase
 
 from frappe_sso_guard.services import service_calls
-from frappe_sso_guard.services.idp import SSONotConfiguredError, TokenRequestError
+from frappe_sso_guard.services.idp import ENTRA_SCOPE_SUFFIX, SSONotConfiguredError, TokenRequestError
 from frappe_sso_guard.services.service_calls import (
 	EXPIRY_MARGIN_SECONDS,
 	call_instance,
@@ -68,8 +68,9 @@ class CallingInstance:
 			)
 		)
 		self.enterContext(
-			patch.object(
-				service_calls, "get_openid_configuration", return_value={"token_endpoint": TOKEN_ENDPOINT}
+			patch(
+				"frappe_sso_guard.services.idp.get_openid_configuration",
+				return_value={"token_endpoint": TOKEN_ENDPOINT},
 			)
 		)
 		self.enterContext(patch.object(service_calls, "get_idp_type", side_effect=lambda: self.idp_type))
@@ -189,7 +190,7 @@ class TestServiceCalls(CallingInstance, IntegrationTestCase):
 			requests.ConnectionError("unreachable"),
 		):
 			with self.subTest(failure=failure):
-				with patch.object(service_calls, "get_openid_configuration", side_effect=failure):
+				with patch("frappe_sso_guard.services.idp.get_openid_configuration", side_effect=failure):
 					with self.assertRaises(TokenRequestError):
 						get_service_token(SERVICE_AUDIENCE)
 		self.assertEqual(self.idp.requests, [])
@@ -245,7 +246,7 @@ class SigningIdentityProvider(IdentityProvider):
 		self.idp_type = idp_type
 
 	def issue(self, data: dict) -> str:
-		audience = data["scope"].removesuffix(service_calls.ENTRA_SCOPE_SUFFIX)
+		audience = data["scope"].removesuffix(ENTRA_SCOPE_SUFFIX)
 		claims_for = (
 			self.testcase.entra_claims if self.idp_type == "Entra ID" else self.testcase.keycloak_claims
 		)
