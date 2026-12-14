@@ -111,6 +111,7 @@ This app is still being built. Check the following before relying on it.
 - [Set sign-in policy and recovery access](#set-sign-in-policy-and-recovery-access)
 - [Manage teams and review accounts](#manage-teams-and-review-accounts)
 - [Give a service access to the Frappe API](#give-a-service-access-to-the-frappe-api)
+- [Call another site as the person signed in](#call-another-site-as-the-person-signed-in)
 - [Manage API keys, reports and the audit log](#manage-api-keys-reports-and-the-audit-log)
 
 ### Sign in and out
@@ -390,6 +391,95 @@ curl -s -H "Authorization: Bearer <access_token>" <other site URL>/api/method/fr
 | An expired token | Under the calling client's **Advanced** tab, set **Access Token Lifespan** to 1 second. Take a token by hand, wait 65 seconds, then send it by hand: the other site allows 60 seconds for clock skew. Set the lifespan back to the realm's afterwards |
 
 `call_instance` replaces a refused token once, so it recovers from an expired token by itself; that is why the expired one is sent by hand.
+
+### Call another site as the person signed in
+
+Use this when code on one Frappe site calls another site while a person is signed in, and the call must run there as that person, with their rights. The identity provider exchanges the token the person received at sign-in for one issued for the other site, which is what Entra ID calls On-Behalf-Of. No token is written to the database and nobody connects anything: the tokens come with the person's sign-in and go at their logout. Work done while nobody is signed in, such as a scheduled job, calls as the service instead: see [5. Call another Frappe instance](#5-call-another-frappe-instance).
+
+The steps below use Keycloak 26.2 or later. For Entra ID, see [Calls as a person](docs/02-configuration-and-deployment.md#calls-as-a-person).
+
+#### 1. Let the sign-in client exchange tokens
+
+1. In the Keycloak admin console, open the **calling** site's browser client, the one from [Register the browser client](#1-register-the-browser-client), such as `frappe-browser`.
+2. On its **Settings** tab, under **Capability config**, select **Standard Token Exchange** and save. Keep **Standard flow**: people still sign in through it.
+
+![Keycloak Capability config with Standard flow and Standard Token Exchange selected](docs/images/user-guide/keycloak-token-exchange.png)
+
+The browser client signs people in, and now also exchanges their tokens.
+
+3. If the other site's audience has no client scope yet, create one under **Client scopes → Create client scope**, named after the other site's `sso_service_token_audience`, such as `frappe-other`, with an **Audience** mapper that adds that value to access tokens, as in [5. Call another Frappe instance](#5-call-another-frappe-instance).
+4. Back on the browser client, open **Client scopes → Add client scope**, select that scope and add it as **Optional**.
+
+![Client scopes of frappe-browser with frappe-other assigned as Optional](docs/images/user-guide/keycloak-optional-scope.png)
+
+Optional: the site asks for this audience only when it exchanges a token for the other site, never at sign-in.
+
+#### 2. Turn it on at both sites
+
+On the calling site, keep each person's sign-in tokens for their session:
+
+```bash
+bench --site <calling site> set-config sso_on_behalf_calls 1
+```
+
+Only a sign-in made with the setting on holds tokens to exchange, so people already signed in sign in again.
+
+On the other site, accept a person's token from the calling site's browser client:
+
+```bash
+bench --site <other site> set-config sso_user_token_clients '["frappe-browser"]' --parse
+```
+
+The other site runs the call as the account the person's own sign-in there bound to them, so the person must have signed in to the other site at least once. No account is created by such a call, and administrative, standard and break-glass accounts are refused.
+
+#### 3. Call from your code
+
+Call from code that runs in the person's request, such as a whitelisted method they call, naming the other site by its audience:
+
+```python
+from frappe_sso_guard.services.service_calls import call_instance_on_behalf
+
+reply = call_instance_on_behalf("GET", "https://other.example.org/api/method/frappe.auth.get_logged_user", "frappe-other")
+```
+
+| When | The code gets |
+| --- | --- |
+| The person signed in through the identity provider and has an account on the other site | The other site's answer, run there as the person |
+| The person has no account bound on the other site | HTTP 401 |
+| A background job, an API key or service token, a session opened before the setting, or a person whose Keycloak session has ended | `SignInRequiredError`: the person must sign in again, or the work calls with `call_instance` as the service |
+| Keycloak refuses for another reason, such as an audience the client may not ask for | `TokenRequestError`, with Keycloak's error code |
+
+The exchanged token is kept for the session until 60 seconds before it expires. If the other site answers 401, a new token is exchanged and the request sent once more.
+
+#### Verify the call as a person
+
+Run these on a test site, where both sites reach Keycloak at the address of the issuer they pin, with a test person who has signed in to both sites once. A session ID signs in as that person: use it for this check only.
+
+1. Sign in to the calling site in a browser as the test person. In the browser's developer tools, under **Application → Cookies**, copy the value of `sid`.
+2. In the calling site's console, act in that session and ask the other site who you are:
+
+```bash
+bench --site <calling site> console
+```
+
+```python
+from frappe_sso_guard.services.service_calls import call_instance_on_behalf
+
+frappe.set_user("<the person's email>")
+frappe.local.session.sid = "<sid from the browser>"
+call_instance_on_behalf("GET", "<other site URL>/api/method/frappe.auth.get_logged_user", "<audience>").json()
+```
+
+**Expected result** · `{'message': '<the person's account on the other site>'}`.
+
+3. Check that what should stop the call does:
+
+| Check | How | Expected |
+| --- | --- | --- |
+| No account on the other site | Repeat with a test person who never signed in there | HTTP 401 |
+| Logout | Log out in the browser, then call again with the same `sid` | `SignInRequiredError` |
+| Keycloak session ended | Sign in again and copy the new `sid`. In Keycloak, open **Users →** the person **→ Sessions** and click **Logout all sessions**. Call again | `SignInRequiredError` |
+| Outside the person's session | Run `frappe.set_user("<the person's email>")` again without setting the `sid`, as a background job runs, and call | `SignInRequiredError` |
 
 ### Manage API keys, reports and the audit log
 
