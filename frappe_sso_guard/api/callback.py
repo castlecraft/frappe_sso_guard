@@ -28,6 +28,7 @@ from frappe_sso_guard.services.idp import (
 	make_code_challenge,
 	verify_id_token,
 )
+from frappe_sso_guard.services.on_behalf import get_sign_in_scope, keep_sign_in_tokens
 from frappe_sso_guard.services.team_membership import read_groups, set_teams
 from frappe_sso_guard.services.user_matching import SignInRefused, find_or_bind_user, get_user_immutable_id
 
@@ -62,6 +63,7 @@ def start(state: str | None = None):
 		client_id = get_oauth_keys(key_name)["client_id"]
 		auth_url_data = frappe.db.get_value("Social Login Key", key_name, "auth_url_data")
 		redirect_uri = get_redirect_uri(key_name)
+		on_behalf_scope = get_sign_in_scope()
 	except SSONotConfiguredError, ValueError, requests.RequestException:
 		frappe.log_error(title="Single sign-on could not start")
 		return _show_failure(_("Single sign-on is not available right now. Please try again later."), 502)
@@ -81,6 +83,9 @@ def start(state: str | None = None):
 	)
 
 	params = {"scope": DEFAULT_SCOPE, **json.loads(auth_url_data or "{}")}
+	# Added to a scope the Social Login Key sets too: without it, no call can be made on the person's behalf.
+	if on_behalf_scope:
+		params["scope"] = f"{params['scope']} {on_behalf_scope}"
 	params.update(
 		{
 			"response_type": "code",
@@ -168,7 +173,9 @@ def handle_callback(code: str | None = None, state: str | None = None, error: st
 		return _show_failure(str(e), 403)
 
 	frappe.flags.oidc_session_authorized = True
-	frappe.local.login_manager.login_as(user, session_end=_get_session_end(config["session_max_hours"]))
+	session_end = _get_session_end(config["session_max_hours"])
+	frappe.local.login_manager.login_as(user, session_end=session_end)
+	keep_sign_in_tokens(tokens, key_name, issuer, session_end)
 	log_audit_event(
 		event_type="Login Success",
 		status="Success",

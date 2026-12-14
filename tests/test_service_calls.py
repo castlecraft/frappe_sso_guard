@@ -8,7 +8,7 @@ import requests
 
 from frappe_sso_guard.services import service_calls
 from frappe_sso_guard.services.idp import SSONotConfiguredError, TokenRequestError
-from frappe_sso_guard.services.service_calls import call_instance, get_service_token
+from frappe_sso_guard.services.service_calls import call_instance, call_instance_on_behalf, get_service_token
 
 ISSUER = "https://keycloak.example.org/realms/frappe"
 TOKEN_ENDPOINT = ISSUER + "/protocol/openid-connect/token"
@@ -99,3 +99,30 @@ def test_a_401_replaces_the_token_once(mock_frappe, mocker, token_endpoint):
 	mock_frappe.cache.delete_value.assert_called_once_with(
 		f"sso_service_token:{ISSUER}:calling-instance:peer"
 	)
+
+
+def test_a_call_on_behalf_refused_with_401_is_sent_once_more_with_a_new_token(mocker):
+	tokens = mocker.patch.object(service_calls, "get_token_on_behalf", side_effect=["stale", "fresh"])
+	forget = mocker.patch.object(service_calls, "forget_token_on_behalf")
+	request = mocker.patch.object(service_calls.requests, "request")
+	request.side_effect = [mocker.Mock(status_code=401), mocker.Mock(status_code=200)]
+
+	reply = call_instance_on_behalf("GET", "https://peer.example.org/api/method/ping", "peer")
+
+	assert reply.status_code == 200
+	assert [call.args for call in tokens.call_args_list] == [("peer",), ("peer",)]
+	forget.assert_called_once_with("peer")
+	assert [call.kwargs["headers"]["Authorization"] for call in request.call_args_list] == [
+		"Bearer stale",
+		"Bearer fresh",
+	]
+
+
+def test_a_call_on_behalf_replaces_any_authorization_the_caller_gave(mocker):
+	mocker.patch.object(service_calls, "get_token_on_behalf", return_value="person-token")
+	request = mocker.patch.object(service_calls.requests, "request")
+	request.return_value.status_code = 200
+	call_instance_on_behalf(
+		"POST", "https://peer.example.org/api/method/ping", "peer", headers={"Authorization": "x", "X-A": "1"}
+	)
+	assert request.call_args.kwargs["headers"] == {"Authorization": "Bearer person-token", "X-A": "1"}

@@ -28,6 +28,7 @@ Add the following keys to your site's `site_config.json`:
 - **`sso_mfa_values`**, **`sso_mfa_claim`**: The multi-factor authentication a token must show. See [Multi-Factor Authentication](#7-multi-factor-authentication).
 - **`sso_directory_client_id`**, **`sso_directory_client_secret`**: The read-only credential for [Reconciliation](#8-reconciliation) and the [API key](#9-api-keys) check.
 - **`sso_user_token_clients`**: The clients, by client ID, whose tokens issued for a person this site accepts as that person, on calls from another instance. Empty when absent. See [Calls as a person](#calls-as-a-person).
+- **`sso_on_behalf_calls`** (`1` or `0`, `0` when absent): `1` keeps the tokens of each person's sign-in for their session, so that this site can call another instance as them. **`sso_on_behalf_scope`**: on Entra ID, the scope of this site's own API those calls need. See [Calls as a person](#calls-as-a-person).
 
 These are in the site config, not in SSO Identity Settings, because a System Manager can edit the page and these limit what a System Manager can do.
 
@@ -391,7 +392,7 @@ reply = call_instance("GET", "https://other.example.org/api/method/frappe.auth.g
 - **Entra ID**: the app asks for `<audience>/.default`. Use the receiving application's Application (client) ID as the audience on both sides.
 - The token is kept for the site until 60 seconds before it expires. If the other instance answers 401, the token is replaced and the request sent once more, so a body must be data or JSON, not a stream.
 - A rotated secret is read from the site configuration at the next token request, once Frappe has reloaded it. A token already held stays valid until it expires.
-- The call carries the calling instance's own identity only. Calls made for a user, idempotency, queueing and what to do while the other instance is down are left to the callers.
+- The call carries the calling instance's own identity only; for a call as the person signed in, see [Calls as a person](#calls-as-a-person). Idempotency, queueing and what to do while the other instance is down are left to the callers.
 
 ### Calls as a person
 
@@ -410,3 +411,38 @@ It is in the site config because a client named there acts as anyone it holds a 
 - As for a service account, the account must be enabled, hold no administrative role, and be neither a standard user nor the break-glass account. Its IP restriction applies, to the calling instance's address, and so do its permissions.
 - An identifier bound to more than one account is refused, as it is at sign-in.
 - Each call is logged as `User Token Accepted`; a refusal after the signature as `User Token Refused`.
+
+**On the calling instance**, the token the person's sign-in received is exchanged at the identity provider for one issued for the called instance, while the person is signed in. Turn it on in the site config:
+
+```bash
+bench --site <site> set-config sso_on_behalf_calls 1
+```
+
+```python
+from frappe_sso_guard.services.service_calls import call_instance_on_behalf
+
+reply = call_instance_on_behalf("GET", "https://other.example.org/api/method/frappe.auth.get_logged_user", "frappe-other")
+```
+
+The exchanged token's client is the calling instance's sign-in client, so that is the client the called instance names in `sso_user_token_clients`. No Frappe Connected App is used, and no token is written to the database.
+
+- **Keycloak**: standard token exchange (RFC 8693, Keycloak 26.2 or later). On the calling instance's sign-in client, turn on **Standard token exchange** under **Capability config**, and add the called instance's audience client scope as an optional client scope, as for a service's client. The exchanged token holds the person's `sub`, the sign-in client in `azp` and the called instance's audience, and lives as long as the realm's access tokens.
+- **Entra ID**: the On-Behalf-Of flow, which exchanges only a token issued for the calling instance's own API. On the calling instance's application, expose an API with a delegated scope and name it in the site config: sign-in then also asks for it and for `offline_access`. On the called instance's application, expose a delegated scope as well, add it to the calling application's API permissions and grant admin consent: nobody is there to consent when the call is made. The calling instance asks for `<audience>/.default`.
+
+  ```bash
+  bench --site <site> set-config sso_on_behalf_scope "api://<calling application ID>/Frappe.Call"
+  ```
+
+How the tokens are held:
+
+- Sign-in keeps the access and refresh tokens the identity provider returned, for that session only: in Redis, encrypted with the site's encryption key, under a digest of the session ID, so that only a request in that session reaches them. They are removed at logout and expire at the session's absolute end at the latest. A session that sign-in through the identity provider did not open, such as the break-glass account's, holds none.
+- An exchanged token is kept for the session until 60 seconds before it expires. The person's token is renewed with the refresh token before it expires. If the called instance answers 401, a new token is exchanged and the request sent once more.
+- `SignInRequiredError` is raised when no token can be had for the person until they sign in again: in a background job, a request made with an API key or a service token, a session opened before the setting was turned on, once their session at the identity provider has ended, or when the identity provider asks for consent or another factor. Their tokens are then dropped. Any other refusal raises `TokenRequestError` with the OAuth error code, never the identity provider's text.
+- Work done outside the person's session calls with `call_instance`, as the service.
+
+Limits:
+
+- Keycloak refuses the exchange once the person's session there has ended, and its **SSO Session Idle**, 30 minutes by default, may be shorter than the Frappe session: a renewal on a call extends it, but a person who makes no such call for longer must sign in again before the next one.
+- The called instance does not check the exchanged token for multi-factor authentication: the calling instance's sign-in did.
+- Tokens lost from Redis, by a flush or eviction, mean the person must sign in again before the next call.
+- Entra ID is tested against a mock only.

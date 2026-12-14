@@ -1,11 +1,12 @@
 # Copyright (c) 2026, International Committee of the Red Cross and contributors
 # For license information, please see license.txt
 
-"""Calls from this instance to another Frappe instance, authenticated as this instance's own service.
+"""Calls from this instance to another Frappe instance, as this instance's own service or on behalf of the
+person signed in here.
 
-The other instance accepts the token through its SSO Service Account mapping, in
-guard/service_accounts.py. Only the service's own identity is carried: calls made for a user,
-idempotency, queueing and what to do while the other instance is down are left to their callers.
+The other instance accepts a service's token through its SSO Service Account mapping, and a person's
+through the binding that person's sign-in made there, in guard/service_accounts.py. Idempotency,
+queueing and what to do while the other instance is down are left to the callers.
 """
 
 from typing import Any
@@ -20,6 +21,7 @@ from frappe_sso_guard.services.idp import (
 	get_token_endpoint,
 	request_client_credentials_token,
 )
+from frappe_sso_guard.services.on_behalf import forget_token_on_behalf, get_token_on_behalf
 
 TOKEN_CACHE_PREFIX = "sso_service_token"
 # A token is renewed this long before it expires, so that it cannot expire between the cache and the
@@ -68,19 +70,49 @@ def call_instance(
 	identity provider may have revoked it or rotated its keys before it expired. A second 401 is
 	returned as it is. The request is sent twice in that case, so data must not be a stream.
 	"""
-
-	def send() -> requests.Response:
-		token_headers = {**(headers or {}), "Authorization": f"Bearer {get_service_token(audience)}"}
-		return requests.request(
-			method, url, params=params, json=json, data=data, headers=token_headers, timeout=timeout
-		)
-
-	response = send()
+	request = {"params": params, "json": json, "data": data, "headers": headers, "timeout": timeout}
+	response = _send(method, url, get_service_token(audience), **request)
 	if response.status_code == 401:
 		issuer, client_id, _client_secret = _get_service_identity()
 		frappe.cache.delete_value(get_token_cache_key(issuer, client_id, audience))
-		response = send()
+		response = _send(method, url, get_service_token(audience), **request)
 	return response
+
+
+def call_instance_on_behalf(
+	method: str,
+	url: str,
+	audience: str,
+	*,
+	params: dict[str, Any] | None = None,
+	json: Any = None,
+	data: dict[str, Any] | str | bytes | None = None,
+	headers: dict[str, str] | None = None,
+	timeout: float = CALL_TIMEOUT_SECONDS,
+) -> requests.Response:
+	"""Sends a request to another instance on behalf of the person signed in to this session, so that it
+	runs there as them, with their rights.
+
+	The token is exchanged for the person's own from their sign-in here (services/on_behalf.py). It raises
+	SignInRequiredError when no token can be had for them until they sign in again, as in a background job:
+	work done outside the person's session calls with call_instance, as the service. A 401 is retried once
+	with a newly exchanged token, as call_instance does.
+	"""
+	request = {"params": params, "json": json, "data": data, "headers": headers, "timeout": timeout}
+	response = _send(method, url, get_token_on_behalf(audience), **request)
+	if response.status_code == 401:
+		forget_token_on_behalf(audience)
+		response = _send(method, url, get_token_on_behalf(audience), **request)
+	return response
+
+
+def _send(
+	method: str, url: str, token: str, *, headers: dict[str, str] | None, **request: Any
+) -> requests.Response:
+	# The token replaces any Authorization header the caller gave.
+	return requests.request(
+		method, url, headers={**(headers or {}), "Authorization": f"Bearer {token}"}, **request
+	)
 
 
 def _get_service_identity() -> tuple[str, str, str]:

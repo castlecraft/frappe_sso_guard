@@ -23,7 +23,8 @@ from frappe.utils.oauth import create_oauth_state
 from jwt.algorithms import RSAAlgorithm
 
 from frappe_sso_guard.api.callback import FLOW_COOKIE_PREFIX, handle_callback, start
-from frappe_sso_guard.services import idp, team_membership
+from frappe_sso_guard.services import idp, on_behalf, team_membership
+from frappe_sso_guard.services.on_behalf import TOKEN_EXCHANGE, SignInRequiredError, get_token_on_behalf
 
 PROVIDER_KEY = "test_sso_provider"
 CLIENT_ID = "test-client"
@@ -61,6 +62,7 @@ class MockIdentityProvider:
 		self.identity_claims = identity_claims
 		self.authorize_params: dict = {}
 		self.token_urls: list[str] = []
+		self.grants: list[dict] = []
 		self.claim_overrides: dict = {}
 		self.sign_with = dict(key=_pem(SIGNING_KEY), algorithm="RS256")
 
@@ -96,14 +98,26 @@ class MockIdentityProvider:
 
 	def post(self, url, data=None, timeout=None):
 		self.token_urls.append(url)
+		if data["grant_type"] != "authorization_code":
+			# A call on the person's behalf, made after sign-in.
+			self.grants.append(dict(data))
+			return self._response({"access_token": "exchanged-token", "expires_in": 300})
 		digest = hashlib.sha256(data["code_verifier"].encode()).digest()
 		challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
 		if challenge != self.authorize_params.get("code_challenge"):
 			return self._response({}, failed=True)
-		return self._response({"id_token": self.id_token()})
+		return self._response(
+			{
+				"id_token": self.id_token(),
+				"access_token": "sign-in-access-token",
+				"refresh_token": "sign-in-refresh-token",
+				"expires_in": 300,
+				"token_type": "Bearer",
+			}
+		)
 
 	def _response(self, body: dict, failed: bool = False):
-		response = MagicMock()
+		response = MagicMock(status_code=400 if failed else 200)
 		response.json.return_value = body
 		response.raise_for_status.side_effect = requests.HTTPError("400") if failed else None
 		return response
@@ -859,3 +873,64 @@ class TestCallback(IntegrationTestCase):
 		self.assertEqual(self._request_at(past_end, sid), SSO_USER)
 		self.assertEqual(self._request_at(past_end, sid), "Guest")
 		self._assert_session_ended()
+
+	# Calls on the person's behalf
+
+	def _on_behalf_calls(self, **conf):
+		self.enterContext(patch.dict(frappe.conf, {"sso_on_behalf_calls": 1, **conf}))
+
+	def test_sign_in_keeps_the_persons_tokens_for_their_session_until_logout(self):
+		self._on_behalf_calls()
+		sid, _session_end = self._open_session(hours=1)
+		key = f"{on_behalf.CACHE_PREFIX}:{hashlib.sha256(sid.encode()).hexdigest()}"
+		self.addCleanup(frappe.cache.delete_value, key)
+		self.assertLessEqual(frappe.cache.ttl(frappe.cache.make_key(key)), 3600)
+
+		self.assertEqual(get_token_on_behalf("peer-instance"), "exchanged-token")
+		[exchange] = self.provider.grants
+		self.assertEqual(
+			{name: exchange[name] for name in ("grant_type", "subject_token", "scope", "client_id")},
+			{
+				"grant_type": TOKEN_EXCHANGE,
+				"subject_token": "sign-in-access-token",
+				"scope": "peer-instance",
+				"client_id": CLIENT_ID,
+			},
+		)
+
+		self.login_manager.logout()
+		self.assertIsNone(frappe.cache.get_value(key, expires=True, use_local_cache=False))
+
+	def test_sign_in_keeps_no_token_unless_on_behalf_calls_are_on(self):
+		self._open_session(hours=1)
+		with self.assertRaises(SignInRequiredError):
+			get_token_on_behalf("peer-instance")
+		self.assertEqual(self.provider.grants, [])
+
+	def test_entra_sign_in_also_asks_for_this_instances_api_and_a_refresh_token(self):
+		self._use(_entra(), "Entra ID")
+		self._start()
+		self.assertEqual(self.provider.authorize_params["scope"], "openid email profile")
+
+		self._on_behalf_calls(sso_on_behalf_scope="api://calling-instance/Frappe.Call")
+		self._start()
+		self.assertEqual(
+			self.provider.authorize_params["scope"],
+			"openid email profile offline_access api://calling-instance/Frappe.Call",
+		)
+
+	def test_keycloak_sign_in_asks_for_no_more_with_on_behalf_calls_on(self):
+		self._use(_keycloak(), "Keycloak")
+		self._on_behalf_calls()
+		self._start()
+		self.assertEqual(self.provider.authorize_params["scope"], "openid email profile")
+
+	def test_entra_sign_in_does_not_start_without_this_instances_api(self):
+		self._use(_entra(), "Entra ID")
+		self._on_behalf_calls()
+		set_request(method="GET", path="/")
+		frappe.local.cookie_manager = CookieManager()
+		frappe.local.response = frappe._dict()
+		start(state=create_oauth_state("/after-sign-in"))
+		self.assertEqual(frappe.local.response["http_status_code"], 502)
+		self.assertNotIn("location", frappe.local.response)

@@ -1,17 +1,36 @@
 # Copyright (c) 2026, International Committee of the Red Cross and contributors
 # For license information, please see license.txt
 
+import hashlib
 import json
-from unittest.mock import patch
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import frappe
+import requests
 from frappe.tests import IntegrationTestCase
 from frappe.utils import set_request
 
 from frappe_sso_guard.guard import service_accounts
+from frappe_sso_guard.services import on_behalf, service_calls
 from frappe_sso_guard.services.audit import get_audit_logger
+from frappe_sso_guard.services.idp import SSONotConfiguredError, TokenRequestError
+from frappe_sso_guard.services.on_behalf import (
+	JWT_BEARER,
+	TOKEN_EXCHANGE,
+	SignInRequiredError,
+	forget_sign_in_tokens,
+	forget_token_on_behalf,
+	get_token_on_behalf,
+	keep_sign_in_tokens,
+)
+from frappe_sso_guard.services.service_calls import call_instance_on_behalf
 from frappe_sso_guard.tests.utils import (
+	PEER_URL,
+	SERVICE_AUDIENCE,
+	SERVICE_ISSUER,
 	WHOAMI,
 	ServiceAccountSite,
 	SignedTokenSite,
@@ -20,6 +39,10 @@ from frappe_sso_guard.tests.utils import (
 )
 
 PROVIDER = "test_sso_user_tokens"
+# This instance's own sign-in, whose client makes the exchange.
+SIGN_IN_KEY = "test_sso_on_behalf"
+SIGN_IN_SECRET = "synthetic-sign-in-secret"
+TOKEN_ENDPOINT = SERVICE_ISSUER + "/protocol/openid-connect/token"
 GET_LIST = "/api/method/frappe.client.get_list?doctype=SSO%20Service%20Account"
 CANNOT_BE_USED = "The bound account cannot be used by a call from another instance"
 
@@ -277,3 +300,270 @@ class TestUserAndServiceTokens(PersonSite, ServiceAccountSite, IntegrationTestCa
 		self.assertEqual(
 			self.refused(self.person_token()), ["More than one account here is bound to this person"]
 		)
+
+
+def _reply(status_code: int, body: dict) -> MagicMock:
+	response = MagicMock(status_code=status_code)
+	response.json.return_value = body
+	return response
+
+
+class TokenEndpoint:
+	"""The identity provider's token endpoint as calls on a person's behalf use it: it renews the token
+	from sign-in and exchanges it, or refuses each grant with the errors it is given, in turn."""
+
+	def __init__(self, exchanged_token):
+		self.exchanged_token = exchanged_token
+		self.requests: list[dict] = []
+		self.refusals: dict[str, list[str]] = {}
+		self.reachable = True
+
+	def post(self, url, data=None, timeout=None):
+		self.requests.append(dict(data))
+		if not self.reachable:
+			raise requests.ConnectionError(f"{url} {data}")
+		if errors := self.refusals.get(data["grant_type"]):
+			return _reply(400, {"error": errors.pop(0), "error_description": f"refused {data}"})
+		if data["grant_type"] == "refresh_token":
+			renewed = sum(request["grant_type"] == "refresh_token" for request in self.requests)
+			return _reply(200, {"access_token": f"renewed-{renewed}", "expires_in": 300})
+		return _reply(200, {"access_token": self.exchanged_token(), "expires_in": 300})
+
+	def grants(self) -> list[str]:
+		return [request["grant_type"] for request in self.requests]
+
+
+class OnBehalfSite(PersonSite):
+	"""A PersonSite where calls on the person's behalf are on, with this instance's sign-in client and
+	the identity provider's token endpoint, which issues a token the person's account here accepts."""
+
+	def setUp(self):
+		super().setUp()
+		self.set_config(
+			sso_on_behalf_calls=1,
+			# Where Frappe looks for a provider's client before its Social Login Key.
+			**{f"{SIGN_IN_KEY}_login": {"client_id": self.person_client, "client_secret": SIGN_IN_SECRET}},
+		)
+		# Made once: tokens signed in different seconds differ.
+		self.exchanged = self.person_token()
+		self.idp = TokenEndpoint(lambda: self.exchanged)
+		self.enterContext(
+			patch(
+				"frappe_sso_guard.services.idp.get_openid_configuration",
+				return_value={"token_endpoint": TOKEN_ENDPOINT},
+			)
+		)
+		self.enterContext(patch.object(requests, "post", side_effect=self.idp.post))
+		self.sid = frappe.generate_hash()
+
+	@contextmanager
+	def in_session(self, user: str | None = None, sid: str | None = None):
+		"""This thread as a session, by default the one the person's sign-in opened."""
+		# nosemgrep: frappe-semgrep-rules.rules.security.frappe-setuser -- reviewed: the test acts as the person's session, then as Administrator again.
+		frappe.set_user(user or self.person.name)
+		frappe.local.session.sid = sid or self.sid
+		try:
+			yield
+		finally:
+			# nosemgrep: frappe-semgrep-rules.rules.security.frappe-setuser -- reviewed: back to the Administrator the test's records are made as.
+			frappe.set_user("Administrator")
+
+	def sign_in(self, expires_in: int = 300, refresh_token: str | None = "sign-in-refresh"):
+		"""Keeps what the callback keeps when sign-in opens the person's session."""
+		tokens = {"access_token": "sign-in-access", "refresh_token": refresh_token, "expires_in": expires_in}
+		session_end = (datetime.now(tz=UTC) + timedelta(hours=1)).isoformat()
+		with self.in_session():
+			keep_sign_in_tokens(tokens, SIGN_IN_KEY, SERVICE_ISSUER, session_end)
+		self.addCleanup(self._sign_out)
+
+	def _sign_out(self):
+		with self.in_session():
+			forget_sign_in_tokens()
+
+	def token_on_behalf(self, audience: str = SERVICE_AUDIENCE) -> str:
+		with self.in_session():
+			return get_token_on_behalf(audience)
+
+
+class TestCallsOnBehalf(OnBehalfSite, IntegrationTestCase):
+	"""The calling side: the person's token from sign-in, exchanged for one for the other instance."""
+
+	def test_the_sign_in_token_is_exchanged_by_this_instances_client_and_kept(self):
+		self.sign_in()
+		self.assertEqual(self.token_on_behalf(), self.token_on_behalf())
+		[exchange] = self.idp.requests
+		self.assertEqual(
+			exchange,
+			{
+				"grant_type": TOKEN_EXCHANGE,
+				"subject_token": "sign-in-access",
+				"subject_token_type": on_behalf.ACCESS_TOKEN_TYPE,
+				"requested_token_type": on_behalf.ACCESS_TOKEN_TYPE,
+				"scope": SERVICE_AUDIENCE,
+				"client_id": self.person_client,
+				"client_secret": SIGN_IN_SECRET,
+			},
+		)
+
+	def test_only_the_session_sign_in_opened_and_its_person_find_the_tokens(self):
+		self.sign_in()
+		for user, sid in (
+			(self.person.name, frappe.generate_hash()),
+			("Administrator", self.sid),
+			# A background job's session ID is the user's name.
+			(self.person.name, self.person.name),
+		):
+			with self.subTest(user=user, sid=sid), self.in_session(user, sid):
+				with self.assertRaises(SignInRequiredError):
+					get_token_on_behalf(SERVICE_AUDIENCE)
+		self.assertEqual(self.idp.requests, [])
+
+	def test_nothing_is_kept_unless_on_behalf_calls_are_on_and_it_goes_at_logout(self):
+		self.set_config(sso_on_behalf_calls=0)
+		self.sign_in()
+		with self.assertRaises(SignInRequiredError):
+			self.token_on_behalf()
+
+		self.set_config(sso_on_behalf_calls=1)
+		self.sign_in()
+		self.assertIn(
+			"frappe_sso_guard.services.on_behalf.forget_sign_in_tokens", frappe.get_hooks("on_logout")
+		)
+		self._sign_out()
+		with self.assertRaises(SignInRequiredError):
+			self.token_on_behalf()
+
+	def test_the_tokens_are_kept_encrypted_in_redis_and_expire_with_the_session(self):
+		self.sign_in()
+		self.token_on_behalf()
+		key = f"{on_behalf.CACHE_PREFIX}:{hashlib.sha256(self.sid.encode()).hexdigest()}"
+		stored = frappe.cache.get_value(key, expires=True, use_local_cache=False)
+		for secret in ("sign-in-access", "sign-in-refresh", self.exchanged, self.sid):
+			self.assertNotIn(secret, stored)
+		self.assertLessEqual(frappe.cache.ttl(frappe.cache.make_key(key)), 3600)
+
+	def test_a_sign_in_token_about_to_expire_is_renewed_before_the_exchange(self):
+		self.sign_in(expires_in=on_behalf.EXPIRY_MARGIN_SECONDS)
+		self.token_on_behalf()
+		renewal, exchange = self.idp.requests
+		self.assertEqual(
+			renewal,
+			{
+				"grant_type": "refresh_token",
+				"refresh_token": "sign-in-refresh",
+				"client_id": self.person_client,
+				"client_secret": SIGN_IN_SECRET,
+			},
+		)
+		self.assertEqual(exchange["subject_token"], "renewed-1")
+
+		# The renewal returned no refresh token: the one from sign-in is kept for the next.
+		with self.in_session():
+			forget_token_on_behalf(SERVICE_AUDIENCE)
+		self.idp.refusals[TOKEN_EXCHANGE] = ["invalid_request"]
+		self.token_on_behalf()
+		self.assertEqual(self.idp.requests[-2]["refresh_token"], "sign-in-refresh")
+
+	def test_a_refused_renewal_asks_the_person_to_sign_in_again_and_forgets_their_tokens(self):
+		for refresh_token in ("sign-in-refresh", None):
+			with self.subTest(refresh_token=refresh_token):
+				self.idp.requests.clear()
+				self.sign_in(expires_in=0, refresh_token=refresh_token)
+				self.idp.refusals["refresh_token"] = ["invalid_grant"]
+				with self.assertRaises(SignInRequiredError):
+					self.token_on_behalf()
+				with self.assertRaises(SignInRequiredError):
+					self.token_on_behalf()
+				self.assertEqual(self.idp.grants(), ["refresh_token"] if refresh_token else [])
+
+	def test_a_token_revoked_before_its_expiry_is_renewed_once_and_exchanged_again(self):
+		self.sign_in()
+		# As Keycloak answers once the person's session there has ended, before the token expires.
+		self.idp.refusals[TOKEN_EXCHANGE] = ["invalid_request"]
+		self.assertEqual(self.token_on_behalf(), self.exchanged)
+		self.assertEqual(self.idp.grants(), [TOKEN_EXCHANGE, "refresh_token", TOKEN_EXCHANGE])
+		self.assertEqual(self.idp.requests[-1]["subject_token"], "renewed-1")
+
+	def test_a_refusal_only_the_person_can_lift_is_not_retried(self):
+		for error in ("interaction_required", "consent_required"):
+			with self.subTest(error=error):
+				self.idp.requests.clear()
+				self.sign_in()
+				self.idp.refusals[TOKEN_EXCHANGE] = [error]
+				with self.assertRaises(SignInRequiredError) as refused:
+					self.token_on_behalf()
+				self.assertIn(error, str(refused.exception))
+				self.assertEqual(self.idp.grants(), [TOKEN_EXCHANGE])
+
+	def test_a_refusal_the_person_cannot_lift_is_a_token_request_error_and_keeps_their_sign_in(self):
+		self.sign_in()
+		self.idp.refusals[TOKEN_EXCHANGE] = ["unauthorized_client", "unauthorized_client"]
+		with self.assertRaises(TokenRequestError) as refused:
+			self.token_on_behalf()
+		self.assertEqual(refused.exception.error, "unauthorized_client")
+		self.assertNotIn(SIGN_IN_SECRET, str(refused.exception))
+		self.assertEqual(self.token_on_behalf(), self.exchanged)
+
+	def test_an_identity_provider_that_cannot_be_reached_is_a_token_request_error(self):
+		self.sign_in()
+		self.idp.reachable = False
+		with self.assertRaises(TokenRequestError) as refused:
+			self.token_on_behalf()
+		self.assertIsNone(refused.exception.error)
+		self.assertNotIn(SIGN_IN_SECRET, str(refused.exception))
+		self.assertEqual(self.idp.grants(), [TOKEN_EXCHANGE])
+		self.idp.reachable = True
+		self.assertEqual(self.token_on_behalf(), self.exchanged)
+
+	def test_entra_id_is_asked_on_behalf_of_and_renews_the_token_for_this_instances_api(self):
+		self.assertEqual(on_behalf.get_sign_in_scope(), "")
+		self.use_idp_type("Entra ID")
+		with self.assertRaises(SSONotConfiguredError):
+			on_behalf.get_sign_in_scope()
+		self.set_config(sso_on_behalf_scope="api://calling-instance/Frappe.Call")
+		self.assertEqual(on_behalf.get_sign_in_scope(), "offline_access api://calling-instance/Frappe.Call")
+
+		self.sign_in(expires_in=0)
+		self.token_on_behalf("api://peer-instance")
+		renewal, exchange = self.idp.requests
+		self.assertEqual(renewal["scope"], "offline_access api://calling-instance/Frappe.Call")
+		self.assertEqual(
+			{name: exchange[name] for name in ("grant_type", "assertion", "requested_token_use", "scope")},
+			{
+				"grant_type": JWT_BEARER,
+				"assertion": "renewed-1",
+				"requested_token_use": "on_behalf_of",
+				"scope": "api://peer-instance/.default",
+			},
+		)
+
+
+class TestCallsOnBehalfThroughThisSite(OnBehalfSite, IntegrationTestCase):
+	"""Both sides: this site calls itself on the person's behalf, and its guard runs the call as them."""
+
+	def setUp(self):
+		super().setUp()
+		self.enterContext(patch.object(service_calls.requests, "request", side_effect=self.through_this_site))
+
+	def call(self):
+		with self.in_session():
+			return call_instance_on_behalf("GET", PEER_URL + WHOAMI, SERVICE_AUDIENCE)
+
+	def test_the_call_runs_on_the_other_instance_as_the_person(self):
+		self.sign_in()
+		reply = self.call()
+		self.assertEqual(reply.status_code, 200)
+		self.assertEqual(reply.json()["message"], self.person.name)
+
+	def test_a_refused_call_is_sent_once_more_with_a_newly_exchanged_token(self):
+		tokens = iter([self.person_token(aud="another-instance"), self.person_token()])
+		self.idp.exchanged_token = lambda: next(tokens)
+		self.sign_in()
+		reply = self.call()
+		self.assertEqual(reply.status_code, 200)
+		self.assertEqual((self.calls, self.idp.grants()), (2, [TOKEN_EXCHANGE, TOKEN_EXCHANGE]))
+
+	def test_a_person_with_no_account_bound_on_the_other_instance_is_refused(self):
+		self.idp.exchanged_token = lambda: self.person_token(sub=str(uuid4()))
+		self.sign_in()
+		self.assertEqual(self.call().status_code, 401)
