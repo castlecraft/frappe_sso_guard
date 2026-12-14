@@ -445,4 +445,4 @@ Limits:
 - Keycloak refuses the exchange once the person's session there has ended, and its **SSO Session Idle**, 30 minutes by default, may be shorter than the Frappe session: a renewal on a call extends it, but a person who makes no such call for longer must sign in again before the next one.
 - The called instance does not check the exchanged token for multi-factor authentication: the calling instance's sign-in did.
 - Tokens lost from Redis, by a flush or eviction, mean the person must sign in again before the next call.
-- Entra ID is tested against a mock only.
+- Entra ID is tested against a mock only. Keycloak 26.8.2 is tested with two instances: see [Two instances](04-local-development-with-keycloak.md#two-instances).
