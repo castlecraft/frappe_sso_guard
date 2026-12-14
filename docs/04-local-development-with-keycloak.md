@@ -68,7 +68,7 @@ The realm also holds `frappe-sso-guard-directory`, a service account with only `
 
 ## 4. The test
 
-[`frappe_sso_guard/tests/test_keycloak.py`](../frappe_sso_guard/tests/test_keycloak.py) goes through Keycloak's real pages: sign-in, refusals, a replayed callback, logout and reconciliation. It creates and deletes its own realm, and leaves your `frappe-sso-guard` realm alone.
+[`frappe_sso_guard/tests/test_keycloak.py`](../frappe_sso_guard/tests/test_keycloak.py) goes through Keycloak's real pages: sign-in, refusals, a replayed callback, logout and reconciliation, and a sign-in whose token Keycloak then exchanges for one issued for another instance, until logout. It creates and deletes its own realm, and leaves your `frappe-sso-guard` realm alone.
 
 ```bash
 bench --site dev.localhost set-config allow_tests true

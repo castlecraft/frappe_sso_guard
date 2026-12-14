@@ -5,11 +5,13 @@ import html
 import os
 import re
 import unittest
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 from urllib.parse import parse_qs, urljoin, urlparse
 
 import frappe
+import jwt
 import requests
 from frappe.tests import IntegrationTestCase
 from frappe.tests.test_api import make_request
@@ -18,7 +20,12 @@ from frappe.utils import get_test_client, get_url, now_datetime
 from frappe_sso_guard import commands
 from frappe_sso_guard.api import callback
 from frappe_sso_guard.guard import login_page, session_guard
-from frappe_sso_guard.services import idp, team_membership
+from frappe_sso_guard.services import idp, on_behalf, team_membership
+from frappe_sso_guard.services.on_behalf import (
+	SignInRequiredError,
+	forget_sign_in_tokens,
+	get_token_on_behalf,
+)
 from frappe_sso_guard.tasks.reconciliation import reconcile_users
 from frappe_sso_guard.tests.utils import delete_user, remove_traces_of_deleted
 
@@ -615,3 +622,64 @@ class TestKeycloak(IntegrationTestCase):
 		self.assertEqual(summary["disabled"], 0, summary)
 		self.assertTrue(frappe.db.get_value("User", LEAVER, "enabled"))
 		frappe.db.rollback()
+
+	# Calls on the person's behalf
+
+	def _allow_token_exchange(self, audience: str):
+		"""Lets the sign-in client exchange the tokens it receives for ones issued for an audience."""
+		created = self.admin._call(
+			"POST",
+			"/client-scopes",
+			json={
+				"name": audience,
+				"protocol": "openid-connect",
+				"attributes": {"include.in.token.scope": "true", "display.on.consent.screen": "false"},
+				"protocolMappers": [
+					{
+						"name": f"{audience} audience",
+						"protocol": "openid-connect",
+						"protocolMapper": "oidc-audience-mapper",
+						"config": {"included.custom.audience": audience, "access.token.claim": "true"},
+					}
+				],
+			},
+		)
+		scope = created.headers["Location"].rsplit("/", 1)[1]
+		client = self.admin._call("GET", "/clients", params={"clientId": self.secrets["client_id"]}).json()[0]
+		client.setdefault("attributes", {})["standard.token.exchange.enabled"] = "true"
+		self.admin._call("PUT", f"/clients/{client['id']}", json=client)
+		self.admin._call("PUT", f"/clients/{client['id']}/optional-client-scopes/{scope}")
+
+	@contextmanager
+	def _in_session(self, user: str, sid: str):
+		"""This thread as the session the browser's sign-in opened."""
+		# nosemgrep: frappe-semgrep-rules.rules.security.frappe-setuser -- reviewed: the test acts as the person's session, then as Administrator again.
+		frappe.set_user(user)
+		frappe.local.session.sid = sid
+		try:
+			yield
+		finally:
+			# nosemgrep: frappe-semgrep-rules.rules.security.frappe-setuser -- reviewed: back to the Administrator the test's records are made as.
+			frappe.set_user("Administrator")
+
+	def _forget_sign_in(self, user: str, sid: str):
+		with self._in_session(user, sid):
+			forget_sign_in_tokens()
+
+	def test_sign_in_keeps_the_token_keycloak_exchanges_for_another_instance_until_logout(self):
+		audience = "frappe-peer-instance"
+		self._allow_token_exchange(audience)
+		self.enterContext(patch.object(on_behalf, "is_enabled", return_value=True))
+		self._sign_in("sso.active")
+		sid = self.browser.cookies[urlparse(self.site_url).netloc]["sid"]
+		self.addCleanup(self._forget_sign_in, ACTIVE, sid)
+
+		with self._in_session(ACTIVE, sid):
+			token = get_token_on_behalf(audience)
+		claims = jwt.decode(token, options={"verify_signature": False})
+		self.assertIn(audience, claims["aud"])
+		self.assertEqual((claims["azp"], claims["sub"]), (self.secrets["client_id"], self._binding(ACTIVE)))
+
+		self._log_out()
+		with self._in_session(ACTIVE, sid), self.assertRaises(SignInRequiredError):
+			get_token_on_behalf(audience)
