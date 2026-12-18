@@ -68,6 +68,24 @@ def sign_in(expires_in: int = 300, refresh_token: str | None = "refresh"):
 	keep_sign_in_tokens(tokens, "provider", ISSUER, SESSION_END)
 
 
+def renewed_while_waiting(mock_frappe):
+	"""The next time this request waits for the session's lock, another request of the session renews."""
+	acquire = mock_frappe.cache.lock.return_value.acquire
+
+	def wait():
+		acquire.side_effect = None
+		tokens = {"access_token": "renewed-elsewhere", "refresh_token": "refresh-2", "expires_in": 300}
+		keep_sign_in_tokens(tokens, "provider", ISSUER, SESSION_END)
+		return True
+
+	acquire.side_effect = wait
+
+
+def kept(idp) -> dict:
+	[stored] = idp.redis.values()
+	return json.loads(stored.removeprefix("encrypted:"))
+
+
 def test_the_sign_in_token_is_exchanged_once_for_each_audience(idp):
 	sign_in()
 	assert get_token_on_behalf("peer") == get_token_on_behalf("peer") == "exchanged"
@@ -133,6 +151,31 @@ def test_a_token_about_to_expire_is_renewed_before_the_exchange(idp):
 	assert idp.grants() == ["refresh_token", TOKEN_EXCHANGE]
 	assert idp.requests[0]["refresh_token"] == "refresh"
 	assert idp.requests[1]["subject_token"] == "renewed-1"
+
+
+def test_a_renewal_another_request_made_while_this_one_waited_is_used_not_made_again(idp, mock_frappe):
+	sign_in(expires_in=on_behalf.EXPIRY_MARGIN_SECONDS)
+	renewed_while_waiting(mock_frappe)
+	get_token_on_behalf("peer")
+	assert idp.grants() == [TOKEN_EXCHANGE]
+	assert idp.requests[0]["subject_token"] == "renewed-elsewhere"
+
+
+def test_an_exchanged_token_is_kept_without_undoing_a_renewal_made_meanwhile(idp, mock_frappe):
+	sign_in()
+	renewed_while_waiting(mock_frappe)
+	get_token_on_behalf("peer")
+	assert (kept(idp)["access_token"], kept(idp)["refresh_token"]) == ("renewed-elsewhere", "refresh-2")
+	assert kept(idp)["exchanged"]["peer"]["token"] == "exchanged"
+
+
+def test_a_session_whose_tokens_stay_locked_is_a_token_request_error(idp, mock_frappe):
+	sign_in(expires_in=0)
+	mock_frappe.cache.lock.return_value.acquire.return_value = False
+	with pytest.raises(TokenRequestError):
+		get_token_on_behalf("peer")
+	assert idp.requests == []
+	assert idp.redis
 
 
 @pytest.mark.parametrize("refresh_token", ["refresh", None])

@@ -13,15 +13,19 @@ person's session, such as a background job, cannot act on their behalf: it calls
 import hashlib
 import json
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from typing import Any
 
 import frappe
 from frappe.utils.oauth import get_oauth_keys
 from frappe.utils.password import decrypt, encrypt
+from redis.exceptions import LockNotOwnedError
 
 from frappe_sso_guard.services.idp import (
 	ENTRA_ID,
+	HTTP_TIMEOUT_SECONDS,
 	SSONotConfiguredError,
 	TokenRequestError,
 	get_audience_scope,
@@ -34,6 +38,8 @@ from frappe_sso_guard.services.idp import (
 CACHE_PREFIX = "sso_on_behalf"
 # A token is replaced this long before it expires, as a service token is.
 EXPIRY_MARGIN_SECONDS = 60
+# Longer than a renewal's request to the identity provider may take.
+LOCK_SECONDS = HTTP_TIMEOUT_SECONDS + 5
 TOKEN_EXCHANGE = "urn:ietf:params:oauth:grant-type:token-exchange"
 ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token"
 JWT_BEARER = "urn:ietf:params:oauth:grant-type:jwt-bearer"
@@ -108,26 +114,30 @@ def get_token_on_behalf(audience: str) -> str:
 
 	token, lifetime = _exchange_for(held, audience)
 	if lifetime > EXPIRY_MARGIN_SECONDS:
-		held["exchanged"][audience] = {
-			"token": token,
-			"expires_at": time.time() + lifetime - EXPIRY_MARGIN_SECONDS,
-		}
-		_save(held)
+		with _session_lock():
+			# Into what is kept now, which another request of the session may have renewed meanwhile.
+			if current := _load():
+				current["exchanged"][audience] = {
+					"token": token,
+					"expires_at": time.time() + lifetime - EXPIRY_MARGIN_SECONDS,
+				}
+				_save(current)
 	return token
 
 
 def forget_token_on_behalf(audience: str) -> None:
 	"""Drops the token kept for this audience, so that the next call exchanges the person's token again."""
-	if held := _load():
-		held["exchanged"].pop(audience, None)
-		_save(held)
+	with _session_lock():
+		if held := _load():
+			held["exchanged"].pop(audience, None)
+			_save(held)
 
 
 def _exchange_for(held: dict[str, Any], audience: str) -> tuple[str, int]:
 	token_endpoint = get_token_endpoint(held["issuer"])
 	client = get_oauth_keys(held["provider"])
 	if held["expires_at"] - EXPIRY_MARGIN_SECONDS <= time.time():
-		_refresh(held, token_endpoint, client)
+		held = _renew(held, token_endpoint, client)
 	try:
 		return _exchange(held["access_token"], audience, token_endpoint, client)
 	except TokenRequestError as refusal:
@@ -138,7 +148,7 @@ def _exchange_for(held: dict[str, Any], audience: str) -> tuple[str, int]:
 
 	# The person's token may have been revoked before it expired, as when their session at the identity
 	# provider ended: Keycloak then refuses the exchange as invalid_request. A refresh tells.
-	_refresh(held, token_endpoint, client)
+	held = _renew(held, token_endpoint, client)
 	try:
 		return _exchange(held["access_token"], audience, token_endpoint, client)
 	except TokenRequestError as refusal:
@@ -169,6 +179,18 @@ def _exchange(
 		}
 	body, lifetime = request_token(token_endpoint, {**grant, **client})
 	return body["access_token"], lifetime
+
+
+def _renew(held: dict[str, Any], token_endpoint: str, client: dict[str, str]) -> dict[str, Any]:
+	"""The person's tokens, renewed by this request, or by another of the session while it waited."""
+	with _session_lock():
+		current = _load()
+		if not current:
+			raise _sign_in_again(held, "no tokens are kept")
+		if current["access_token"] != held["access_token"]:
+			return current
+		_refresh(current, token_endpoint, client)
+		return current
 
 
 def _refresh(held: dict[str, Any], token_endpoint: str, client: dict[str, str]) -> None:
@@ -203,6 +225,24 @@ def _hold_person_token(held: dict[str, Any], tokens: dict[str, Any], lifetime: i
 def _cache_key() -> str:
 	# The session ID is a credential: the key holds a digest of it.
 	return f"{CACHE_PREFIX}:{hashlib.sha256(frappe.session.sid.encode()).hexdigest()}"
+
+
+@contextmanager
+def _session_lock() -> Iterator[None]:
+	# One request of a session at a time renews or saves its tokens: Keycloak may revoke a refresh token once
+	# used, so two renewals would sign the person out, and a request holding an older copy would save it over
+	# a newer one.
+	lock = frappe.cache.lock(
+		frappe.cache.make_key(f"{_cache_key()}:lock"), timeout=LOCK_SECONDS, blocking_timeout=LOCK_SECONDS
+	)
+	if not lock.acquire():
+		raise TokenRequestError("Another request of this session is still renewing the person's token")
+	try:
+		yield
+	finally:
+		# Held past LOCK_SECONDS, it has expired, and another request may hold it now.
+		with suppress(LockNotOwnedError):
+			lock.release()
 
 
 def _load() -> dict[str, Any] | None:
