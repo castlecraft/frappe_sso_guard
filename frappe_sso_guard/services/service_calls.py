@@ -9,6 +9,7 @@ through the binding that person's sign-in made there, in guard/service_accounts.
 queueing and what to do while the other instance is down are left to the callers.
 """
 
+from functools import partial
 from typing import Any
 
 import frappe
@@ -70,12 +71,12 @@ def call_instance(
 	identity provider may have revoked it or rotated its keys before it expired. A second 401 is
 	returned as it is. The request is sent twice in that case, so data must not be a stream.
 	"""
-	request = {"params": params, "json": json, "data": data, "headers": headers, "timeout": timeout}
-	response = _send(method, url, get_service_token(audience), **request)
+	send = partial(_send, method, url, params=params, json=json, data=data, headers=headers, timeout=timeout)
+	response = send(get_service_token(audience))
 	if response.status_code == 401:
 		issuer, client_id, _client_secret = _get_service_identity()
 		frappe.cache.delete_value(get_token_cache_key(issuer, client_id, audience))
-		response = _send(method, url, get_service_token(audience), **request)
+		response = send(get_service_token(audience))
 	return response
 
 
@@ -98,20 +99,29 @@ def call_instance_on_behalf(
 	work done outside the person's session calls with call_instance, as the service. A 401 is retried once
 	with a newly exchanged token, as call_instance does.
 	"""
-	request = {"params": params, "json": json, "data": data, "headers": headers, "timeout": timeout}
-	response = _send(method, url, get_token_on_behalf(audience), **request)
+	send = partial(_send, method, url, params=params, json=json, data=data, headers=headers, timeout=timeout)
+	response = send(get_token_on_behalf(audience))
 	if response.status_code == 401:
 		forget_token_on_behalf(audience)
-		response = _send(method, url, get_token_on_behalf(audience), **request)
+		response = send(get_token_on_behalf(audience))
 	return response
 
 
 def _send(
-	method: str, url: str, token: str, *, headers: dict[str, str] | None, **request: Any
+	method: str,
+	url: str,
+	token: str,
+	*,
+	params: dict[str, Any] | None,
+	json: Any,
+	data: dict[str, Any] | str | bytes | None,
+	headers: dict[str, str] | None,
+	timeout: float,
 ) -> requests.Response:
 	# The token replaces any Authorization header the caller gave.
+	authorized = {**(headers or {}), "Authorization": f"Bearer {token}"}
 	return requests.request(
-		method, url, headers={**(headers or {}), "Authorization": f"Bearer {token}"}, **request
+		method, url, params=params, json=json, data=data, headers=authorized, timeout=timeout
 	)
 
 
