@@ -11,6 +11,7 @@ from frappe.utils.oauth import get_oauth_keys
 from frappe_sso_guard.guard.session_guard import (
 	get_break_glass_user,
 	is_bound_to_identity_provider,
+	is_own_logout,
 	is_sso_forced,
 )
 from frappe_sso_guard.services.idp import (
@@ -24,7 +25,6 @@ LOGOUT_COOKIE = "sso_logout_pending"
 LOGOUT_COOKIE_SECONDS = 300
 # Only what the page shows: the session guard still refuses everyone but the break-glass account.
 LOCAL_LOGIN_PARAM = "break-glass"
-LOGOUT_COMMANDS = ("logout", "web_logout", "frappe.handler.logout", "frappe.handler.web_logout")
 
 
 def redirect_login_page(context):
@@ -59,7 +59,7 @@ def remember_logout(login_manager):
 	Frappe's logout is a POST answered in JSON, so it cannot redirect the browser itself, and the
 	desk and frappe-ui apps go to /login after it. Without this the next visit signs straight back in.
 	"""
-	if not _is_own_logout():
+	if not is_own_logout():
 		return
 	if not frappe.db.get_single_value("SSO Identity Settings", "enable_single_logout"):
 		return
@@ -73,15 +73,6 @@ def _is_login_page() -> bool:
 	# The context's path is set only after this hook runs, and a page can render with no request.
 	request = getattr(frappe.local, "request", None)
 	return bool(request) and request.path.strip("/") == "login"
-
-
-def _is_own_logout() -> bool:
-	# User.save also runs on_logout, naming no one, when an administrator disables somebody else.
-	# API v2 sets no cmd, so the method comes from the path there.
-	request = getattr(frappe.local, "request", None)
-	if not request:
-		return False
-	return (frappe.form_dict.get("cmd") or request.path.rpartition("/")[2]) in LOGOUT_COMMANDS
 
 
 def _get_end_session_url() -> str | None:

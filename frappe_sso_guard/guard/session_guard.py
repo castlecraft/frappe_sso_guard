@@ -9,10 +9,12 @@ from frappe.utils import cint
 
 from frappe_sso_guard.services.audit import log_audit_event, notify_administrators
 from frappe_sso_guard.services.idp import get_provider_key
+from frappe_sso_guard.services.on_behalf import forget_sign_in_tokens
 
 ADMIN_ROLES = ("Administrator", "System Manager")
 # An app names its own administrative roles here, which the guard then holds as it holds ADMIN_ROLES.
 ADMIN_ROLES_HOOK = "sso_admin_roles"
+LOGOUT_COMMANDS = ("logout", "web_logout", "frappe.handler.logout", "frappe.handler.web_logout")
 
 
 def get_admin_roles() -> set[str]:
@@ -82,6 +84,22 @@ def log_logout(login_manager):
 	if user == "Guest" or not is_sso_configured():
 		return
 	log_audit_event(event_type="Logout", status="Success", user=user)
+
+
+def forget_on_behalf_tokens() -> None:
+	"""on_logout hook: the tokens kept for calls on the person's behalf go with their session."""
+	if is_own_logout():
+		forget_sign_in_tokens()
+
+
+def is_own_logout() -> bool:
+	"""Whether the session running is logging itself out."""
+	# User.save also runs on_logout, naming no one, when an administrator disables or deletes somebody
+	# else, in the administrator's own session. API v2 sets no cmd, so the method comes from the path there.
+	request = getattr(frappe.local, "request", None)
+	if not request:
+		return False
+	return (frappe.form_dict.get("cmd") or request.path.rpartition("/")[2]) in LOGOUT_COMMANDS
 
 
 def _refuse(event_type: str, user: str, details: dict, subject: str, message: str, refusal: str) -> None:

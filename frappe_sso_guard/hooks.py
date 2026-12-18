@@ -16,7 +16,7 @@ on_login = "frappe_sso_guard.guard.session_guard.enforce_session_guard"
 on_logout = [
 	"frappe_sso_guard.guard.session_guard.log_logout",
 	"frappe_sso_guard.guard.login_page.remember_logout",
-	"frappe_sso_guard.services.on_behalf.forget_sign_in_tokens",
+	"frappe_sso_guard.guard.session_guard.forget_on_behalf_tokens",
 ]
 update_website_context = "frappe_sso_guard.guard.login_page.redirect_login_page"
 

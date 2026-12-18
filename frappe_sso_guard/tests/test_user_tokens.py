@@ -427,7 +427,7 @@ class TestCallsOnBehalf(OnBehalfSite, IntegrationTestCase):
 		self.set_config(sso_on_behalf_calls=1)
 		self.sign_in()
 		self.assertIn(
-			"frappe_sso_guard.services.on_behalf.forget_sign_in_tokens", frappe.get_hooks("on_logout")
+			"frappe_sso_guard.guard.session_guard.forget_on_behalf_tokens", frappe.get_hooks("on_logout")
 		)
 		self._sign_out()
 		with self.assertRaises(SignInRequiredError):

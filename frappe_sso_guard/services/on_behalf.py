@@ -86,8 +86,8 @@ def keep_sign_in_tokens(tokens: dict[str, Any], provider: str, issuer: str, sess
 	_save(held)
 
 
-def forget_sign_in_tokens(login_manager=None) -> None:
-	"""on_logout hook: the session's tokens go with it. Otherwise they expire with the session."""
+def forget_sign_in_tokens() -> None:
+	"""Removes the tokens kept for this session, which otherwise expire with it."""
 	frappe.cache.delete_value(_cache_key())
 
 

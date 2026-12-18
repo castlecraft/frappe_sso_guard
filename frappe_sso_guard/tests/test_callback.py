@@ -876,6 +876,12 @@ class TestCallback(IntegrationTestCase):
 
 	# Calls on the person's behalf
 
+	def _call(self, method: str):
+		"""This session's next request calls this method, as Frappe's handler reads it."""
+		set_request(method="POST", path=f"/api/method/{method}")
+		self.addCleanup(setattr, frappe.local, "form_dict", frappe.local.form_dict)
+		frappe.local.form_dict = frappe._dict(cmd=method)
+
 	def _on_behalf_calls(self, **conf):
 		self.enterContext(patch.dict(frappe.conf, {"sso_on_behalf_calls": 1, **conf}))
 
@@ -898,8 +904,20 @@ class TestCallback(IntegrationTestCase):
 			},
 		)
 
+		self._call("logout")
 		self.login_manager.logout()
 		self.assertIsNone(frappe.cache.get_value(key, expires=True, use_local_cache=False))
+
+	def test_logging_someone_else_out_leaves_this_sessions_tokens(self):
+		self._on_behalf_calls()
+		sid, _session_end = self._open_session(hours=1)
+		key = f"{on_behalf.CACHE_PREFIX}:{hashlib.sha256(sid.encode()).hexdigest()}"
+		self.addCleanup(frappe.cache.delete_value, key)
+
+		# As User.save does when this session's user, an administrator, disables or deletes somebody.
+		self._call("frappe.desk.form.save.savedocs")
+		self.login_manager.logout(user="test.someone.else@example.org")
+		self.assertEqual(get_token_on_behalf("peer-instance"), "exchanged-token")
 
 	def test_sign_in_keeps_no_token_unless_on_behalf_calls_are_on(self):
 		self._open_session(hours=1)
