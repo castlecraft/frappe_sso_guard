@@ -10,8 +10,10 @@ from uuid import uuid4
 
 import frappe
 import requests
+from cryptography.fernet import Fernet
 from frappe.tests import IntegrationTestCase
 from frappe.utils import set_request
+from frappe.utils.password import encrypt
 
 from frappe_sso_guard.guard import service_accounts
 from frappe_sso_guard.services import on_behalf, service_calls
@@ -441,6 +443,15 @@ class TestCallsOnBehalf(OnBehalfSite, IntegrationTestCase):
 		for secret in ("sign-in-access", "sign-in-refresh", self.exchanged, self.sid):
 			self.assertNotIn(secret, stored)
 		self.assertLessEqual(frappe.cache.ttl(frappe.cache.make_key(key)), 3600)
+
+	def test_tokens_kept_under_another_encryption_key_are_not_found_and_show_no_message(self):
+		self.sign_in()
+		key = f"{on_behalf.CACHE_PREFIX}:{hashlib.sha256(self.sid.encode()).hexdigest()}"
+		frappe.cache.set_value(key, encrypt("{}", Fernet.generate_key().decode()), expires_in_sec=60)
+		frappe.local.message_log = []
+		with self.assertRaises(SignInRequiredError):
+			self.token_on_behalf()
+		self.assertEqual(frappe.local.message_log, [])
 
 	def test_a_sign_in_token_about_to_expire_is_renewed_before_the_exchange(self):
 		self.sign_in(expires_in=on_behalf.EXPIRY_MARGIN_SECONDS)

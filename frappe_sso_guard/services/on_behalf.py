@@ -252,7 +252,9 @@ def _load() -> dict[str, Any] | None:
 	try:
 		held = json.loads(decrypt(stored))
 	except frappe.ValidationError:
-		# Kept under another encryption key.
+		# Kept under another encryption key. Frappe's decrypt has queued a message about the site's key, which
+		# the person would see although only their sign-in is lost.
+		frappe.clear_last_message()
 		return None
 	# A background job's session ID is the user's name: only a session the sign-in opened finds its tokens,
 	# and only for the person it opened it for.
