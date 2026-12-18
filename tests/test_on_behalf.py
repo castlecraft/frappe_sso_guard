@@ -204,6 +204,17 @@ def test_a_refusal_only_the_person_can_lift_is_not_retried(idp, error):
 	assert idp.redis == {}
 
 
+def test_a_sign_in_required_error_names_no_one(idp):
+	with pytest.raises(SignInRequiredError) as before_sign_in:
+		get_token_on_behalf("peer")
+	sign_in()
+	idp.refusals[TOKEN_EXCHANGE] = ["login_required"]
+	with pytest.raises(SignInRequiredError) as refused:
+		get_token_on_behalf("peer")
+	for error in (before_sign_in.value, refused.value):
+		assert "person@example.org" not in str(error)
+
+
 @pytest.mark.parametrize("errors", [[None], ["unauthorized_client", "unauthorized_client"]])
 def test_any_other_failure_is_a_token_request_error_and_keeps_the_sign_in(idp, errors):
 	sign_in()

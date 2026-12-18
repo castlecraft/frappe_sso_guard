@@ -105,9 +105,7 @@ def get_token_on_behalf(audience: str) -> str:
 	"""
 	held = _load()
 	if not held:
-		raise SignInRequiredError(
-			f"No sign-in of {frappe.session.user} through the identity provider is open in this context"
-		)
+		raise SignInRequiredError("No sign-in through the identity provider is open in this context")
 	exchanged = held["exchanged"].get(audience)
 	if exchanged and exchanged["expires_at"] > time.time():
 		return exchanged["token"]
@@ -144,7 +142,7 @@ def _exchange_for(held: dict[str, Any], audience: str) -> tuple[str, int]:
 		if refusal.error is None:
 			raise
 		if refusal.error in NEEDS_THE_PERSON:
-			raise _sign_in_again(held, refusal.error) from None
+			raise _sign_in_again(refusal.error) from None
 
 	# The person's token may have been revoked before it expired, as when their session at the identity
 	# provider ended: Keycloak then refuses the exchange as invalid_request. A refresh tells.
@@ -153,7 +151,7 @@ def _exchange_for(held: dict[str, Any], audience: str) -> tuple[str, int]:
 		return _exchange(held["access_token"], audience, token_endpoint, client)
 	except TokenRequestError as refusal:
 		if refusal.error in SIGN_IN_ERRORS:
-			raise _sign_in_again(held, refusal.error) from None
+			raise _sign_in_again(refusal.error) from None
 		raise
 
 
@@ -186,7 +184,7 @@ def _renew(held: dict[str, Any], token_endpoint: str, client: dict[str, str]) ->
 	with _session_lock():
 		current = _load()
 		if not current:
-			raise _sign_in_again(held, "no tokens are kept")
+			raise _sign_in_again("no tokens are kept")
 		if current["access_token"] != held["access_token"]:
 			return current
 		_refresh(current, token_endpoint, client)
@@ -195,7 +193,7 @@ def _renew(held: dict[str, Any], token_endpoint: str, client: dict[str, str]) ->
 
 def _refresh(held: dict[str, Any], token_endpoint: str, client: dict[str, str]) -> None:
 	if not held.get("refresh_token"):
-		raise _sign_in_again(held, "no refresh token")
+		raise _sign_in_again("no refresh token")
 	grant = {"grant_type": "refresh_token", "refresh_token": held["refresh_token"]}
 	if scope := get_sign_in_scope():
 		grant["scope"] = scope
@@ -205,14 +203,15 @@ def _refresh(held: dict[str, Any], token_endpoint: str, client: dict[str, str]) 
 		if refusal.error is None:
 			raise
 		# Their session at the identity provider has ended, or the grant was revoked.
-		raise _sign_in_again(held, refusal.error) from None
+		raise _sign_in_again(refusal.error) from None
 	_hold_person_token(held, body, lifetime)
 	_save(held)
 
 
-def _sign_in_again(held: dict[str, Any], reason: str) -> SignInRequiredError:
+def _sign_in_again(reason: str) -> SignInRequiredError:
 	forget_sign_in_tokens()
-	return SignInRequiredError(f"{held['user']} must sign in again through the identity provider: {reason}")
+	# Naming no one: a caller may log it, and the Error Log is no place for a person's address.
+	return SignInRequiredError(f"The person must sign in again through the identity provider: {reason}")
 
 
 def _hold_person_token(held: dict[str, Any], tokens: dict[str, Any], lifetime: int) -> None:
